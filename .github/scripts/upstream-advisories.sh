@@ -34,6 +34,7 @@ export LC_ALL=C
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 EXCEPTIONS="$HERE/upstream-advisories.exceptions"
 NGINX_URL=${ADVISORY_NGINX_URL:-https://nginx.org/en/security_advisories.html}
+NGINX_SEVERITY_NONE="CVE-2009-4487"
 CURL_URL=${ADVISORY_CURL_URL:-https://curl.se/docs/vuln.json}
 PHP_URL=${ADVISORY_PHP_URL:-https://www.php.net/releases/index.php?json&max=100&version=\{branch\}}
 GH_COMMAND=${ADVISORY_GH:-gh api}
@@ -147,16 +148,20 @@ fetch() {
 
 if [[ -n $v_nginx ]]; then
     fetch "$NGINX_URL" "$WORK/nginx.html" nginx
-    # One advisory per <li><p> line, as nginx.org writes them: title, Severity, links, the CVE,
-    # "Not vulnerable:" and "Vulnerable:" (ranges a-b, single versions, "all", or nginx/Windows only).
-    # A "Vulnerable:" line in any other shape fails, so a change to some advisories cannot hide them.
-    awk '
+    # One advisory per <li><p> line, as nginx.org writes them: title, links, the CVE, "Not vulnerable:"
+    # and "Vulnerable:" (ranges a-b, single versions, "all", or nginx/Windows only). A "Severity:" part
+    # after the title is optional: the page dropped it in November 2026; "Severity: none" is still skipped.
+    # Every <li><p> line must be such an advisory, and every (Not) vulnerable line must be one, so a change
+    # to some advisories fails instead of hiding them behind the ones still read.
+    # NGINX_SEVERITY_NONE: the advisories the page rated "Severity: none" before it dropped the severity
+    # (archived page of 2026-11-01: only CVE-2009-4487, "Not vulnerable: none", "Vulnerable: all").
+    awk -v none_ids=" $NGINX_SEVERITY_NONE " '
         function text(re, strip,   s) { if (!match($0, re)) return ""; s = substr($0, RSTART, RLENGTH); sub(strip, "", s); return s }
         function out(skip, from, fk, to, tk) {
             printf "nginx\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", id, toupper(id), title, url, fixed, skip, from, fk, to, tk
         }
-        /<br>Vulnerable: / && !(/^<li><p>/ && /Severity:/) { printf "nginx: közlemény a várt egysoros alakon kívül (<li><p>…Severity:…Vulnerable:): %s\n", substr($0, 1, 160) > "/dev/stderr"; failed = 1; exit 3 }
-        /^<li><p>/ && /Severity:/ {
+        /[Vv]ulnerable: / && !/^<li><p>/ { printf "nginx: közlemény a várt egysoros alakon kívül (<li><p>…Vulnerable:): %s\n", substr($0, 1, 160) > "/dev/stderr"; failed = 1; exit 3 }
+        /^<li><p>/ {
             if ($0 !~ /<br>Vulnerable: /) { printf "nginx: közlemény „Vulnerable:” sor nélkül: %s\n", substr($0, 1, 160) > "/dev/stderr"; failed = 1; exit 3 }
             count++
             title = text("^<li><p>[^<]*", "^<li><p>")
@@ -167,7 +172,7 @@ if [[ -n $v_nginx ]]; then
             url = text("<a href=\"[^\"]*\">Advisory</a>", "\">Advisory</a>$"); sub(/^<a href="/, "", url)
             fixed = text("Not vulnerable: [^<]*", "^Not vulnerable: ")
             vulnerable = text("<br>Vulnerable: [^<]*", "^<br>Vulnerable: ")
-            skip = (severity == "none") ? "az nginx szerint nincs súlyossága (Severity: none)" : ""
+            skip = (severity == "none" || index(none_ids, " " id " ") > 0) ? "az nginx szerint nincs súlyossága (Severity: none)" : ""
             n = split(vulnerable, part, ", ")
             for (i = 1; i <= n; i++) {
                 range = part[i]

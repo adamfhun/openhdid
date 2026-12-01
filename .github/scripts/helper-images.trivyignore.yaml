@@ -19,11 +19,12 @@
 # sor és a `gosu --version` kimenete); eltérésnél megáll, és a bizonyítékot az új binárisra újra elő kell
 # állítani.
 #
-# gosu (a mariadb image /usr/local/bin/gosu fájlja), felülvizsgálva 2026-11-10-én:
-# felülvizsgált gosu: 1.19 (go1.24.6)
-# - A mariadb:12.3.3 image a gosu gyártói 1.19-es binárisát hozza (egyezik a gyártó SHA256SUMS-ával),
-#   Go 1.24.6-tal fordítva; a Trivy a Go-szabványkönyvtár 26 javított sérülékenységét jelzi rajta
-#   (1 CRITICAL, 25 HIGH).
+# gosu (a mariadb image /usr/local/bin/gosu fájlja), felülvizsgálva 2026-11-10-én, a gosu 1.20-ra
+# újra 2026-11-30-án:
+# felülvizsgált gosu: 1.20 (go1.24.6)
+# - A mariadb:12.3.4 image a gosu gyártói 1.20-as binárisát hozza (amd64-en és arm64-en is bájtra egyezik
+#   a gyártó SHA256SUMS-ával), Go 1.24.6-tal fordítva, mint a mariadb:12.3.3 gosu 1.19-e; a Trivy a
+#   Go-szabványkönyvtár 26 javított sérülékenységét jelzi rajta (1 CRITICAL, 25 HIGH), ugyanazokat.
 # - A govulncheck (-mode binary) szerint a gosu egyiket sem éri el: 25 esetben az érintett csomag nincs a
 #   binárisban (crypto/tls, crypto/x509, net, net/http, net/url, net/mail, mime, encoding/asn1,
 #   encoding/xml, html/template), a CVE-2026-39822 (os.Root) csomagja benne van, de az érintett
@@ -39,6 +40,9 @@
 # Kiegészítés, 2026-11-19: a CVE-2026-97054 (net/http, MaxBytesReader, HTTP/1-kiszolgáló) ugyanerre a
 # binárisra szól; a gosu-ban nincs net/http szimbólum (go tool nm: 0 találat, és net, mime/multipart sincs),
 # az érintett kód tehát nincs a binárisban. A felülvizsgált gosu változatlan.
+# Kiegészítés, 2026-11-30 (gosu 1.20, mariadb:12.3.4): a govulncheck 1.10.0 (-mode binary) szerint a
+# gosu 1.20 egyetlen sérülékenységet sem ér el (a 1.19 elérhető CVE-2026-61801-ét is javítja); a Trivy
+# a kivételeken kívül nem talál javítható HIGH/CRITICAL leletet. A kivételek azonosítói és dátumai változatlanok.
 vulnerabilities:
   - id: CVE-2025-61726
     paths:

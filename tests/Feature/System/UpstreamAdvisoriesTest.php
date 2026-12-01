@@ -82,11 +82,12 @@ afterEach(function (): void {
 });
 
 /**
- * One advisory of nginx.org/en/security_advisories.html, one line as the page writes it.
+ * One advisory of nginx.org/en/security_advisories.html, one line as the page writes it. The page has
+ * written no "Severity:" part since November 2026; older pages had one after the title.
  */
-function upstreamAdvisoriesNginx(string $cve, string $vulnerable, string $notVulnerable, string $severity = 'medium', string $title = 'Buffer overflow in a test module'): string
+function upstreamAdvisoriesNginx(string $cve, string $vulnerable, string $notVulnerable, ?string $severity = null, string $title = 'Buffer overflow in a test module'): string
 {
-    return '<li><p>'.$title.'<br>Severity: '.$severity.'<br><a href="https://example.invalid/'.$cve.'">Advisory</a><br>'
+    return '<li><p>'.$title.($severity === null ? '' : '<br>Severity: '.$severity).'<br><a href="https://example.invalid/'.$cve.'">Advisory</a><br>'
         .'<a href="https://www.cve.org/CVERecord?id='.$cve.'">'.$cve.'</a><br>Not vulnerable: '.$notVulnerable.'<br>Vulnerable: '.$vulnerable.'</p></li>';
 }
 
@@ -352,7 +353,9 @@ it('skips the advisories that cannot apply to the image and says why', function 
     $sandbox = upstreamAdvisoriesSandbox([
         'curl' => (string) json_encode([upstreamAdvisoriesCurl('CVE-2099-0002', [['introduced' => '7.0.0'], ['fixed' => '8.25.0']], 'tool', 'command line tool only')]),
         'nginx' => upstreamAdvisoriesNginxPage([
-            upstreamAdvisoriesNginx('CVE-2009-4487', 'all', 'none', 'none', 'An error log data are not sanitized'),
+            // As the page writes it since November 2026, without the "Severity: none" it had before.
+            upstreamAdvisoriesNginx('CVE-2009-4487', 'all', 'none', null, 'An error log data are not sanitized'),
+            upstreamAdvisoriesNginx('CVE-2099-1008', '1.0.0-1.31.8', '1.31.9+', 'none'),
             upstreamAdvisoriesNginx('CVE-2099-1002', 'nginx/Windows 0.7.52-1.31.8', '1.31.9+'),
         ]),
     ]);
@@ -363,7 +366,29 @@ it('skips the advisories that cannot apply to the image and says why', function 
         ->and($result->output())->not->toContain('ÉRINTETT')
         ->and($result->output())->toMatch('/KIHAGYVA\s+libcurl 8\.23\.0\s+CVE-2099-0002\b.*curl parancssori eszköz/u')
         ->and($result->output())->toMatch('/KIHAGYVA\s+nginx 1\.31\.8\s+CVE-2009-4487\b.*Severity: none/u')
+        ->and($result->output())->toMatch('/KIHAGYVA\s+nginx 1\.31\.8\s+CVE-2099-1008\b.*Severity: none/u')
         ->and($result->output())->toMatch('/KIHAGYVA\s+nginx 1\.31\.8\s+CVE-2099-1002\b.*Windows/u');
+});
+
+it('reads the nginx advisories with and without a severity, as nginx.org has written them since November 2026', function (): void {
+    // Verbatim from nginx.org/en/security_advisories.html on 2026-11-30, the first advisory the weekly scan stopped on.
+    $current = '<li><p>Excessive CPU usage in TLS 1.3 with ssl_early_data<br><a href="https://my.f5.com/manage/s/article/K000163947">Advisory</a><br>'
+        .'<a href="https://www.cve.org/CVERecord?id=CVE-2026-132779">CVE-2026-132779</a><br>Not vulnerable: 1.31.10+, 1.30.8+<br>Vulnerable: 1.21.4-1.31.9</p></li>';
+    $sandbox = upstreamAdvisoriesSandbox(['nginx' => upstreamAdvisoriesNginxPage([
+        $current,
+        upstreamAdvisoriesNginx('CVE-2099-1007', '1.31.0-1.31.9', '1.31.10+', 'medium'),
+        upstreamAdvisoriesNginx('CVE-2099-1000', '1.25.0-1.29.6', '1.29.7+, 1.28.3+'),
+    ])]);
+
+    $affected = upstreamAdvisoriesRun($sandbox, ['nginx=1.31.9']);
+    $fixed = upstreamAdvisoriesRun($sandbox, ['nginx=1.31.10']);
+
+    expect($affected->exitCode())->toBe(1, $affected->output().$affected->errorOutput())
+        ->and($affected->output())->toMatch('/ÉRINTETT\s+nginx 1\.31\.9\s+CVE-2026-132779\b.*1\.31\.10/u')
+        ->and($affected->output())->toMatch('/ÉRINTETT\s+nginx 1\.31\.9\s+CVE-2099-1007\b/u')
+        ->and($affected->output())->not->toContain('CVE-2099-1000')
+        ->and($fixed->exitCode())->toBe(0, $fixed->output().$fixed->errorOutput())
+        ->and($fixed->output())->not->toContain('ÉRINTETT');
 });
 
 it('fails loudly when an advisory feed changes its format or cannot be read', function (string $component, array $feeds, string $version): void {
@@ -387,11 +412,15 @@ it('fails loudly when an advisory feed changes its format or cannot be read', fu
     // A page that changes for some advisories only must not hide them behind the ones still read.
     'nginx: one advisory written over two lines' => ['nginx', ['nginx' => upstreamAdvisoriesNginxPage([
         upstreamAdvisoriesNginx('CVE-2099-1000', '1.25.0-1.29.6', '1.29.7+, 1.28.3+'),
-        str_replace('<br>Severity:', "<br>\nSeverity:", upstreamAdvisoriesNginx('CVE-2099-1005', '1.0.0-1.31.8', '1.31.9+')),
+        str_replace('<br>Not vulnerable:', "<br>\nNot vulnerable:", upstreamAdvisoriesNginx('CVE-2099-1005', '1.0.0-1.31.8', '1.31.9+')),
     ])], '1.31.8'],
-    'nginx: one advisory without a severity' => ['nginx', ['nginx' => upstreamAdvisoriesNginxPage([
+    'nginx: one advisory with its vulnerable line renamed' => ['nginx', ['nginx' => upstreamAdvisoriesNginxPage([
         upstreamAdvisoriesNginx('CVE-2099-1000', '1.25.0-1.29.6', '1.29.7+, 1.28.3+'),
-        str_replace('<br>Severity: medium', '', upstreamAdvisoriesNginx('CVE-2099-1006', '1.0.0-1.31.8', '1.31.9+')),
+        str_replace('<br>Vulnerable:', '<br>Affected:', upstreamAdvisoriesNginx('CVE-2099-1006', '1.0.0-1.31.8', '1.31.9+')),
+    ])], '1.31.8'],
+    'nginx: an advisory list item in another shape' => ['nginx', ['nginx' => upstreamAdvisoriesNginxPage([
+        upstreamAdvisoriesNginx('CVE-2099-1000', '1.25.0-1.29.6', '1.29.7+, 1.28.3+'),
+        '<li><p>Buffer overflow in a test module<br>Fixed in 1.31.9</p></li>',
     ])], '1.31.8'],
     'php: an error instead of the release list' => ['php', ['php' => '{"error":"Unknown version"}'], '8.5.12'],
     'php: a list without the pinned version' => ['php', ['php' => upstreamAdvisoriesPhp(['8.4.30' => ['security']])], '8.5.12'],
