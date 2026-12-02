@@ -11,7 +11,7 @@
 # phpredis publish no signature: their SHA-256 comes from the first download.
 
 ARG PHP_IMAGE=php:8.5.13-fpm-alpine3.24@sha256:51414d5291758fe27f58a64c7e8a078465d32cc7dcef7bda803f5b36019802e0
-ARG NODE_IMAGE=node:26.13.1-alpine3.24@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5
+ARG NODE_IMAGE=node:26.14.0-alpine3.24@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f
 ARG COMPOSER_IMAGE=composer:2.11.3@sha256:5b2137f112f939a92788ceb5e55f54859d9dbf467a44037cf7760bdda949f365
 ARG ALPINE_IMAGE=alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 ARG NGINX_VERSION=1.31.10
@@ -143,6 +143,10 @@ RUN set -eux; \
 FROM ${PHP_IMAGE} AS php
 ARG PHPREDIS_VERSION
 ARG PHPREDIS_SHA256
+# The release version is part of the cache key of the layer below: every release upgrades the
+# packages again, where a layer cached by the previous release (the CI cache is shared between
+# releases) would keep that release's packages.
+ARG OPENHDID_VERSION
 SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
 # The base image's own Alpine packages are brought up to the repository's fixed versions
 # first, so a security fix does not wait for the official image to be rebuilt.

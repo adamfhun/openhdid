@@ -4,6 +4,24 @@ All notable changes of OpenHDID releases. The format follows [Keep a Changelog](
 
 Az OpenHDID kiadásainak lényeges változásai. Minden bejegyzés magyarul és angolul is szerepel.
 
+## [1.16.3] – 2026-12-02
+
+### Magyar
+- Platform, biztonsági javítás: az image az Alpine-tároló javított busybox-csomagjaival épül (busybox, busybox-binsh és ssl_client 1.37.0-r32; CVE-2026-140044, december 1-jén közzétéve). A közlemény a `busybox-extras-openrc` csomag webszerver-indítóját írja le, amely a busybox webszerverét rootként, a gyökérmappából szolgálja ki. Ez a csomag nincs az image-ben, és a busybox webszervere sem fut benne; az Alpine azonban a közös forráscsomag minden alcsomagját újra kiadta, ezért a sérülékenységvizsgálók az 1.16.2 busyboxát is jelzik. A build ezentúl minden kiadásban újra lefuttatja az Alpine-csomagok frissítését: a kiadás verziója része a réteg gyorsítótár-kulcsának, mert a CI kiadásokon átívelő gyorsítótára változatlan alap-image mellett az előző kiadás csomagjait adta volna vissza. Node 26.14.0 build-image. A PHP 8.5.13, az nginx 1.31.10, a MariaDB 12.3.4 és a Valkey 9.2.1 változatlan.
+- Függőségek: Filament 5.12.4, Laravel 13.45, Guzzle 8.6.2 és minden Composer-csomag a megengedett legfrissebb változaton; ismert sérülékenység egyikben sincs. npm: Vite 8.4.1, @vitejs/plugin-vue 6.1 és graceful-fs 4.2.12 (csak a build használja őket; magas vagy kritikus közlemény nincs). A graceful-fs ezzel a verzióval a megengedő, MIT-szerű BlueOak-1.0.0 licencre váltott, amely felkerült a kiadás engedélyezett licencei közé; az 1.16.2 ezért még a 4.2.11-et hozta.
+- Ellenőrző eszköz: Trivy 0.77.0 (a kiadás, a heti vizsgálat és a kiadás előtti ellenőrzés sérülékenységvizsgálója).
+- A dokumentumok verziója 1.16.3.
+
+**Frissítés előtt:** migráció és új telepítési kulcs nincs; az 1.16.2-ről a szokásos menet (a két alkalmazásgép gördülően is frissíthető). A `compose.yaml` és a profilfájlok nem változtak, a MariaDB- és a Valkey-image is a régi, ezért a `docker compose up -d` csak az alkalmazás konténereit hozza újra létre. Az 1.16.1-ről vagy régebbiről közvetlenül erre a verzióra lehet frissíteni, az 1.16.2 „Frissítés előtt” teendőivel is (új MariaDB- és Valkey-image, `profile-10k-infra.yaml`), az 1.16.0-ról vagy régebbiről az 1.16.1-éivel is, az 1.15.5-ről vagy régebbiről az 1.16.0-éival is.
+
+### English
+- Platform, security fix: the image is built with the fixed busybox packages of the Alpine repository (busybox, busybox-binsh and ssl_client 1.37.0-r32; CVE-2026-140044, published on December 1). The advisory describes the web server start script of the `busybox-extras-openrc` package, which serves the busybox web server as root from the root folder. That package is not in the image, and the busybox web server does not run in it; Alpine, however, released every subpackage of the shared source package again, so vulnerability scanners flag the busybox of 1.16.2 too. From now on the build upgrades the Alpine packages again in every release: the release version is part of the layer's cache key, because with an unchanged base image the CI build cache, shared between releases, would have handed back the packages of the previous release. Node 26.14.0 build image. PHP 8.5.13, nginx 1.31.10, MariaDB 12.3.4 and Valkey 9.2.1 are unchanged.
+- Dependencies: Filament 5.12.4, Laravel 13.45, Guzzle 8.6.2 and every Composer package at the latest allowed version; none has a known vulnerability. npm: Vite 8.4.1, @vitejs/plugin-vue 6.1 and graceful-fs 4.2.12 (used by the build only; no high or critical advisory). With this version graceful-fs switched to the permissive, MIT-like BlueOak-1.0.0 licence, which joined the licences a release accepts; 1.16.2 therefore still shipped 4.2.11.
+- Checking tool: Trivy 0.77.0 (the vulnerability scanner of the release, the weekly scan and the pre-release check).
+- The documents carry version 1.16.3.
+
+**Before upgrading:** no migration and no new deployment key; from 1.16.2 the usual steps (the two application hosts may be upgraded one after the other). `compose.yaml` and the profile files did not change, the MariaDB and Valkey images neither, so `docker compose up -d` recreates the application containers only. From 1.16.1 or earlier upgrade straight to this release, with the "Before upgrading" steps of 1.16.2 too (new MariaDB and Valkey images, `profile-10k-infra.yaml`), from 1.16.0 or earlier with those of 1.16.1 too, from 1.15.5 or earlier with those of 1.16.0 too.
+
 ## [1.16.2] – 2026-11-30
 
 ### Magyar

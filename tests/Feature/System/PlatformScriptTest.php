@@ -498,6 +498,21 @@ it('verifies the curl source against the pinned signing key alone at build time'
     expect($fingerprint[1] ?? '')->toMatch('/^[0-9A-F]{40}$/');
 });
 
+it('upgrades the Alpine packages again in every release, never from a layer cached by an earlier one', function (): void {
+    $dockerfile = platformScriptRelease('Dockerfile');
+    preg_match('/^FROM \S+ AS php$(.*?)^FROM /ms', $dockerfile, $stage);
+    $php = $stage[1] ?? '';
+    $upgrade = strpos($php, 'apk upgrade --no-cache');
+    $argument = strpos($php, "\nARG OPENHDID_VERSION\n");
+
+    // The CI build cache is shared between releases (one scope per platform), and the base image
+    // digest often stays: only the release version, passed as a build argument, makes it a new layer.
+    expect($upgrade)->toBeInt()
+        ->and($argument)->toBeInt()
+        ->and($argument)->toBeLessThan($upgrade)
+        ->and(substr_count(platformScriptRelease('.github/workflows/release.yml'), 'build-args: OPENHDID_VERSION=${{ steps.version.outputs.version }}'))->toBe(2);
+});
+
 it('keeps pipes into an early-exiting grep or head out of every pipefail stage of the Dockerfile', function (): void {
     $dockerfile = (string) preg_replace('/\\\\\n/', ' ', platformScriptRelease('Dockerfile'));
     $offending = array_values(array_filter(
