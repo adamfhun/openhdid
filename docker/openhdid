@@ -12,6 +12,8 @@
 #   tls-check           validates the mounted certificate and key, prints a summary
 #   check-env [role]    runs the start checks of a role (default web) and exits; nothing starts
 #   healthcheck [live]  used by the image HEALTHCHECK (PHP-FPM answers /up); "live" asks nginx only
+#   check-connect       connects to the database and every Valkey the stores use (install.sh upgrade)
+#   upgrade-eval <id>…  checks a candidate Compose configuration read on the input (install.sh upgrade)
 #   version             prints the release version
 set -eu
 # Files written at run time (the config cache with every secret, logs, uploads, the CA bundle)
@@ -217,10 +219,19 @@ case "$cmd" in
     healthcheck)
         exec php "$SHARE/runtime.php" healthcheck "$@"
         ;;
+    check-connect)
+        load_file_secrets
+        session_store
+        cd "$APP_DIR"
+        exec php "$SHARE/runtime.php" check-connect
+        ;;
+    upgrade-eval)
+        exec php "$SHARE/runtime.php" upgrade-eval "$@"
+        ;;
     version)
         printf '%s\n' "${HDID_VERSION:-unknown}"
         ;;
     *)
-        die "unknown command '$cmd' (web, worker, scheduler, migrate, artisan, key, reload, tls-check, check-env, healthcheck, version)"
+        die "unknown command '$cmd' (web, worker, scheduler, migrate, artisan, key, reload, tls-check, check-env, healthcheck, check-connect, upgrade-eval, version)"
         ;;
 esac

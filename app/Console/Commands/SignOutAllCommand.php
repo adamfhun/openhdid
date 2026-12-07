@@ -20,7 +20,8 @@ class SignOutAllCommand extends Command
 {
     protected $signature = 'hdid:sign-out-all
         {--force : Do not ask for confirmation}
-        {--reason=manual : Why, for the audit entry (for example backup_restore)}';
+        {--reason=manual : Why, for the audit entry (for example backup_restore)}
+        {--schema-tolerant : Touch only the tables and columns that exist (a database restored to an older release, the guided upgrade\'s rollback)}';
 
     protected $description = 'Sign every staff member and client out everywhere (after a restored backup): session epochs, remember-me and mobile tokens, unused one-time codes, and this installation\'s sessions, cache entries and locks (on Valkey by key prefix: the queue and the replay guards stay)';
 
@@ -38,7 +39,7 @@ class SignOutAllCommand extends Command
             }
         }
 
-        $result = $signOut->run($reason);
+        $result = $signOut->run($reason, (bool) $this->option('schema-tolerant'));
 
         $this->components->info(sprintf(
             'Everybody is signed out: the session epoch of %d staff and %d client account(s) moved on, the remember-me tokens are gone, %d mobile token(s) deleted, %d live login link(s) and code(s) used up.',

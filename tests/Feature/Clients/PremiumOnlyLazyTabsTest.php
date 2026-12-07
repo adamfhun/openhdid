@@ -100,13 +100,13 @@ it('adds no number to a hidden client when the lazy load and the create come in 
 
     hideStandardClients();
 
-    $test->update(
+    refusedOrAnswered(fn () => $test->update(
         calls: [
             ['method' => '__lazyLoad', 'params' => [$encoded], 'path' => ''],
             ['method' => 'callMountedAction', 'params' => [], 'path' => ''],
         ],
         updates: mountedCreatePhone('+36309999999'),
-    )->assertNotFound();
+    )->assertNotFound());
 
     expect($this->standard->phoneNumbers()->pluck('number_e164')->all())->toBe(['+36301112233']);
 });
@@ -116,10 +116,10 @@ it('adds no number to a hidden client when the placeholder snapshot is replayed 
 
     hideStandardClients();
 
-    $test->update(
+    refusedOrAnswered(fn () => $test->update(
         calls: [['method' => 'callMountedAction', 'params' => [], 'path' => '']],
         updates: mountedCreatePhone('+36308887777'),
-    )->assertNotFound();
+    )->assertNotFound());
 
     expect($this->standard->phoneNumbers()->pluck('number_e164')->all())->toBe(['+36301112233']);
 });
@@ -129,7 +129,7 @@ it('renders nothing of a hidden client when the placeholder snapshot is refreshe
 
     hideStandardClients();
 
-    $test->call('$refresh')->assertNotFound()->assertDontSee('+36301112233');
+    refusedOrAnswered(fn () => $test->call('$refresh')->assertNotFound()->assertDontSee('+36301112233'));
 });
 
 it('refuses the lazy load of a hidden client tab over HTTP, through the whole middleware stack', function (): void {

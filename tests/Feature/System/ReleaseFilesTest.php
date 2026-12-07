@@ -220,7 +220,8 @@ it('documents the installer in the published guides and the upgrade steps', func
         // The single-host steps and the infra host step of the two-host section, in both languages.
         ->and(substr_count($upgrade, "./install.sh check\n"))->toBe(4)
         ->and($upgrade)->toContain('./install.sh fix --only ENV-07')
-        ->and(preg_match_all('/^v=/m', $upgrade))->toBe(2);
+        // The manual steps and the one-time bootstrap of the guided upgrade, in both languages.
+        ->and(preg_match_all('/^v=/m', $upgrade))->toBe(4);
 
     foreach (['README.md', 'README.hu.md'] as $readme) {
         expect(releaseFilesRead($readme))->toContain('-O "$base/install.sh" -O "$base/SHA256SUMS"');

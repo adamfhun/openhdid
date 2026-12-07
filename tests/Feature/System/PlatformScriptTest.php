@@ -192,6 +192,7 @@ function platformScriptSandbox(): array
         'https://api.github.com/repos/hadolint/hadolint/releases/latest' => $release($tagOf('ghcr.io/hadolint/hadolint')),
         'https://api.github.com/repos/yannh/kubeconform/releases/latest' => $release($tagOf('ghcr.io/yannh/kubeconform')),
         'https://api.github.com/repos/koalaman/shellcheck/releases/latest' => $release($tagOf('koalaman/shellcheck')),
+        'https://api.github.com/repos/sigstore/cosign/releases/latest' => $release($tagOf('ghcr.io/sigstore/cosign/cosign')),
         'https://api.github.com/repos/kubernetes-sigs/kustomize/releases?per_page=30' => json_encode([['tag_name' => 'kustomize/'.$tagOf('registry.k8s.io/kustomize/kustomize')]]),
     ];
     $index = [];

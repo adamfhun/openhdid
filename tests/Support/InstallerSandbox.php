@@ -211,7 +211,7 @@ final class InstallerSandbox
      *
      * @param  array<string, string>  $env
      */
-    public function installed(array $env = [], string $profile = '5k', string $role = 'single'): self
+    public function installed(array $env = [], string $profile = '5k', string $role = 'single', string $version = self::INSTALLED_VERSION): self
     {
         $files = ['compose.yaml' => 'compose.yaml', 'backup.sh' => 'backup.sh', '.env.example' => 'env.example'];
         $composeFile = ['5k' => 'compose.yaml:profiles/5k/compose.yaml', '10k-single' => 'compose.yaml:profiles/10k/single.yaml', '10k-ha' => 'compose.yaml:profiles/10k/compose.yaml', 'trial' => ''][$profile];
@@ -222,7 +222,7 @@ final class InstallerSandbox
         File::copyDirectory($this->release.'/profiles', $this->dir.'/profiles');
 
         $values = [
-            'OPENHDID_VERSION' => self::INSTALLED_VERSION, 'COMPOSE_FILE' => $composeFile, 'COMPOSE_PROFILES' => 'db,redis',
+            'OPENHDID_VERSION' => $version, 'COMPOSE_FILE' => $composeFile, 'COMPOSE_PROFILES' => 'db,redis',
             'OPENHDID_TLS' => 'off', 'TRUSTED_PROXIES' => '10.0.0.2', 'OPENHDID_MONITORING_ALLOW' => '10.0.0.2',
             'APP_ENV' => 'production', 'APP_KEY' => self::FAKE_APP_KEY, 'APP_URL' => 'https://hdid.example.org',
             'DB_PASSWORD' => self::DB_PASSWORD, 'REDIS_PASSWORD' => self::REDIS_PASSWORD,
@@ -235,13 +235,13 @@ final class InstallerSandbox
         ]);
 
         mkdir($this->dir.'/.install', 0700, true);
-        file_put_contents($this->dir.'/.install/state', "installer_version=1.15.0\nprofile={$profile}\nrole={$role}\nproject=openhdid\nopenhdid_version=1.15.0\n");
-        copy($this->release.'/.env.example', $this->dir.'/.install/env.example-1.15.0');
+        file_put_contents($this->dir.'/.install/state', "installer_version={$version}\nprofile={$profile}\nrole={$role}\nproject=openhdid\nopenhdid_version={$version}\n");
+        copy($this->release.'/.env.example', $this->dir.'/.install/env.example-'.$version);
         $sums = [];
         foreach (['compose.yaml' => 'compose.yaml', 'backup.sh' => 'backup.sh', 'profiles/5k/compose.yaml' => 'profile-5k.yaml', 'profiles/10k/compose.yaml' => 'profile-10k.yaml', 'profiles/10k/single.yaml' => 'profile-10k-single.yaml'] as $file => $asset) {
             $sums[] = hash_file('sha256', $this->dir.'/'.$file).'  '.$asset;
         }
-        file_put_contents($this->dir.'/.install/SHA256SUMS-1.15.0', implode("\n", $sums)."\n");
+        file_put_contents($this->dir.'/.install/SHA256SUMS-'.$version, implode("\n", $sums)."\n");
         mkdir($this->dir.'/backup/'.date('Y-m-d_His', time() - 3600), 0700, true);
         foreach (['tls', 'ca'] as $folder) {
             is_dir($this->dir.'/'.$folder) || mkdir($this->dir.'/'.$folder, 0755);
@@ -254,11 +254,11 @@ final class InstallerSandbox
         if ($profile !== '10k-ha') {
             array_push($services, 'mariadb', 'valkey', 'valkey-sessions');
         }
-        $ps = ['migrate|exited||0|ghcr.io/adamfhun/openhdid:1.15.0'];
+        $ps = ["migrate|exited||0|ghcr.io/adamfhun/openhdid:{$version}"];
         $inspect = ["migrate|{$started}|false|0"];
         foreach ($services as $service) {
             $health = in_array($service, ['web', 'mariadb', 'valkey', 'valkey-sessions'], true) ? 'healthy' : '';
-            $ps[] = "{$service}|running|{$health}|0|".(in_array($service, ['mariadb', 'valkey', 'valkey-sessions'], true) ? $service : 'ghcr.io/adamfhun/openhdid:1.15.0');
+            $ps[] = "{$service}|running|{$health}|0|".(in_array($service, ['mariadb', 'valkey', 'valkey-sessions'], true) ? $service : "ghcr.io/adamfhun/openhdid:{$version}");
             $inspect[] = "{$service}|{$started}|false|0";
         }
         $health = '';
@@ -445,6 +445,78 @@ final class InstallerSandbox
 
         return substr(sprintf('%o', fileperms($path)), -3);
     }
+
+    /**
+     * A release folder for install.sh upgrade --from: the release files of this tree in the release
+     * layout, the given upgrade manifest and release.txt (the target version), a stand-in backup.sh
+     * (backup.sh has tests of its own) unless the test gives one, and a SHA256SUMS over all of
+     * them. Returns the folder and the SHA-256 of its SHA256SUMS (--trust-from).
+     *
+     * @param  array<string, string>  $files  asset name => content, over the tree's
+     * @return array{0: string, 1: string}
+     */
+    public function upgradeRelease(string $manifest, string $target, array $files = [], string $folder = 'upgrade-release'): array
+    {
+        $dir = $this->root.'/'.$folder;
+        File::deleteDirectory($dir);
+        mkdir($dir, 0700, true);
+        $map = [
+            'compose.yaml' => 'compose.yaml', 'env.example' => '.env.example', 'db.env.example' => 'db.env.example',
+            'UPGRADE.md' => 'UPGRADE.md', 'TROUBLESHOOTING.md' => 'TROUBLESHOOTING.md', 'install.sh' => null,
+            'profile-5k.yaml' => 'profiles/5k/compose.yaml', 'profile-10k.yaml' => 'profiles/10k/compose.yaml',
+            'profile-10k-single.yaml' => 'profiles/10k/single.yaml', 'profile-10k-infra.yaml' => 'profiles/10k/infra.yaml',
+        ];
+        foreach ($map as $asset => $source) {
+            copy($source === null ? $this->dir.'/install.sh' : $this->release.'/'.$source, $dir.'/'.$asset);
+        }
+        file_put_contents($dir.'/env.example', (string) preg_replace('/^OPENHDID_VERSION=.*$/m', 'OPENHDID_VERSION='.$target, (string) file_get_contents($dir.'/env.example')));
+        file_put_contents($dir.'/upgrade.manifest', $manifest);
+        file_put_contents($dir.'/release.txt', "version={$target}
+image=ghcr.io/adamfhun/openhdid
+");
+        file_put_contents($dir.'/backup.sh', self::BACKUP_STAND_IN);
+        foreach ($files as $asset => $content) {
+            file_put_contents($dir.'/'.$asset, $content);
+        }
+        $sums = [];
+        foreach (scandir($dir) ?: [] as $asset) {
+            if (is_file($dir.'/'.$asset) && $asset !== 'SHA256SUMS') {
+                $sums[] = hash_file('sha256', $dir.'/'.$asset).'  '.$asset;
+            }
+        }
+        file_put_contents($dir.'/SHA256SUMS', implode("\n", $sums)."\n");
+
+        return [$dir, hash_file('sha256', $dir.'/SHA256SUMS')];
+    }
+
+    /**
+     * backup.sh for the upgrade tests: logs its arguments, makes the named backup folder and says
+     * "kész: backup/<name>" as the real one does; "verify" passes unless FAKE_BACKUP_VERIFY=fail.
+     */
+    private const BACKUP_STAND_IN = <<<'BASH'
+#!/usr/bin/env bash
+set -euo pipefail
+dir="" label="" command=backup
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --dir) dir=$2; shift 2 ;;
+        --label) label=$2; shift 2 ;;
+        verify | restore) command=$1; shift ;;
+        *) shift ;;
+    esac
+done
+printf 'backup.sh %s caller=%s
+' "$command" "${OPENHDID_UPGRADE_CALLER:-}" >> "${FAKE_DIR:?}/backup.log"
+case $command in
+    backup)
+        [[ ${FAKE_BACKUP:-} != fail ]] || { echo "HIBA: a mentés nem sikerült" >&2; exit 1; }
+        name="2026-12-01_120000${label:+_$label}"
+        mkdir -p "$dir/backup/$name"
+        echo "    kész: backup/$name" ;;
+    verify) [[ ${FAKE_BACKUP_VERIFY:-} != fail ]] || exit 1; echo "rendben" ;;
+    restore) echo "    kész: az adatok visszaállítva" ;;
+esac
+BASH;
 
     /** The commands the fake answers for. */
     public const FAKED = ['docker', 'kubectl', 'curl', 'nproc', 'free', 'df', 'ss', 'getent', 'timedatectl', 'sleep', 'id'];

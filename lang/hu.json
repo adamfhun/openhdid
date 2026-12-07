@@ -2536,5 +2536,9 @@
     "The question was deleted.": "A kérdést törölték.",
     "The question is switched off.": "A kérdés ki van kapcsolva.",
     "Answered to an earlier wording of the question; the client has to answer it again.": "A kérdés korábbi szövegére adott válasz; az ügyfélnek újra meg kell válaszolnia.",
-    "Why not usable": "Miért nem használható"
+    "Why not usable": "Miért nem használható",
+    "Upgrade in progress": "Frissítés folyamatban",
+    "Service unavailable": "A szolgáltatás nem érhető el",
+    "The system is being upgraded and will be back in a few minutes. Please try again later.": "A rendszer frissítése folyik, néhány perc múlva újra elérhető. Kérjük, próbálja újra később.",
+    "The service is not available for a moment. Please try again later.": "A szolgáltatás átmenetileg nem érhető el. Kérjük, próbálja újra később."
 }

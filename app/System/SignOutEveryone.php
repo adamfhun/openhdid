@@ -19,8 +19,10 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Schema;
 use Laravel\Sanctum\PersonalAccessToken;
 use Laravel\Sanctum\Sanctum;
+use Throwable;
 
 /**
  * Ends every sign-in of every account at once: after a restored backup
@@ -41,6 +43,12 @@ use Laravel\Sanctum\Sanctum;
  * whole. Deleting the locks frees running work too: the callers stop the
  * workers and the scheduler first. Audited as access.revoked_all with the
  * counts.
+ *
+ * Schema-tolerant (the guided upgrade's rollback, install.sh upgrade --rollback): the database was
+ * just restored to an older release's schema, from 1.0.0 on, and this newer code signs everybody
+ * out over it. Only the tables and columns that exist are touched (before 1.2.0 there is no
+ * session epoch: the sessions and the remember-me tokens still go), and an audit entry the old
+ * table cannot take is left out rather than failing the rollback.
  */
 final class SignOutEveryone
 {
@@ -62,6 +70,9 @@ final class SignOutEveryone
     /** @var array<string, true> the Valkey/Redis databases swept in this run, per prefix */
     private array $swept = [];
 
+    /** Only the tables and columns that exist are touched (a restored older schema). */
+    private bool $tolerant = false;
+
     public function __construct(
         private readonly Auditor $auditor,
         private readonly RedisKeySweep $sweep,
@@ -76,28 +87,34 @@ final class SignOutEveryone
      *
      * @return array{users: int, clients: int, tokens: int, codes: int, session_store: string, cache_store: string, sessions_separate: bool, session_keys: ?int, cache_keys: ?int, lock_keys: ?int}
      */
-    public function run(string $reason): array
+    public function run(string $reason, bool $schemaTolerant = false): array
     {
         $this->swept = [];
+        $this->tolerant = $schemaTolerant;
         $accounts = [];
         foreach (PrincipalType::cases() as $type) {
             // A higher epoch ends every browser session that started before, whatever
             // the session store; the remember-me cookie goes with the token.
-            $accounts[$type->value] = DB::table(app($type->modelClass())->getTable())
-                ->update(['session_epoch' => DB::raw('session_epoch + 1'), 'remember_token' => null]);
+            $table = app($type->modelClass())->getTable();
+            $changes = [];
+            if ($this->has($table, 'session_epoch')) {
+                $changes['session_epoch'] = DB::raw('session_epoch + 1');
+            }
+            if ($this->has($table, 'remember_token')) {
+                $changes['remember_token'] = null;
+            }
+            $accounts[$type->value] = $changes === [] ? 0 : DB::table($table)->update($changes);
         }
 
         /** @var class-string<PersonalAccessToken> $tokenModel */
         $tokenModel = Sanctum::personalAccessTokenModel();
-        $tokens = $tokenModel::query()->delete();
+        $tokens = $this->has((new $tokenModel)->getTable()) ? $tokenModel::query()->delete() : 0;
 
         // Every unused one-time secret (login link, SMS, mobile and IVR code) is used up,
         // whatever its expiry says: the dump brings back the ones consumed or revoked since
         // the backup. The decryptable copy and the lookup go with it, as on every other
         // way a code is used up; so does a copy an earlier release left on a used code.
-        $codes = OneTimeCode::query()->usable()->count();
-        OneTimeCode::query()->whereNull('consumed_at')->update(['consumed_at' => now(), 'lookup' => null, 'secret_encrypted' => null]);
-        OneTimeCode::query()->whereNotNull('secret_encrypted')->update(['secret_encrypted' => null]);
+        $codes = $schemaTolerant ? $this->useUpCodesOnAnyRelease() : $this->useUpCodes();
 
         $sessionKeys = $this->emptySessionStore();
         [$cacheKeys, $lockKeys] = $this->emptyCache();
@@ -115,9 +132,59 @@ final class SignOutEveryone
             'lock_keys' => $lockKeys,
         ];
 
-        $this->auditor->record('access.revoked_all', null, ['reason' => $reason] + $result);
+        try {
+            $this->auditor->record('access.revoked_all', null, ['reason' => $reason] + $result);
+        } catch (Throwable $e) {
+            // An older schema's audit table may not take today's entry: the sign-out itself is done.
+            if (! $schemaTolerant) {
+                throw $e;
+            }
+        }
 
         return $result;
+    }
+
+    /** Whether a table (and a column of it) exists; always true outside the schema-tolerant run. */
+    private function has(string $table, ?string $column = null): bool
+    {
+        if (! $this->tolerant) {
+            return true;
+        }
+
+        return Schema::hasTable($table) && ($column === null || Schema::hasColumn($table, $column));
+    }
+
+    private function useUpCodes(): int
+    {
+        $codes = OneTimeCode::query()->usable()->count();
+        OneTimeCode::query()->whereNull('consumed_at')->update(['consumed_at' => now(), 'lookup' => null, 'secret_encrypted' => null]);
+        OneTimeCode::query()->whereNotNull('secret_encrypted')->update(['secret_encrypted' => null]);
+
+        return $codes;
+    }
+
+    /**
+     * The same on whatever columns the restored release's one_time_codes table has: every code not
+     * used yet counts (its expiry may lack the instant twin of 1.15.1).
+     */
+    private function useUpCodesOnAnyRelease(): int
+    {
+        $table = (new OneTimeCode)->getTable();
+        if (! $this->has($table, 'consumed_at')) {
+            return 0;
+        }
+        $changes = ['consumed_at' => now()];
+        foreach (['lookup', 'secret_encrypted'] as $column) {
+            if ($this->has($table, $column)) {
+                $changes[$column] = null;
+            }
+        }
+        $codes = DB::table($table)->whereNull('consumed_at')->update($changes);
+        if ($this->has($table, 'secret_encrypted')) {
+            DB::table($table)->whereNotNull('secret_encrypted')->update(['secret_encrypted' => null]);
+        }
+
+        return $codes;
     }
 
     /**
@@ -142,6 +209,10 @@ final class SignOutEveryone
         }
 
         if ($handler instanceof DatabaseSessionHandler) {
+            if (! $this->has((string) config('session.table'))) {
+                return 0;
+            }
+
             return DB::connection(config('session.connection'))->table((string) config('session.table'))->delete();
         }
 
@@ -175,7 +246,12 @@ final class SignOutEveryone
         }
 
         if ($store instanceof DatabaseStore) {
-            return $this->thinDatabaseCache($store, (array) config('cache.stores.'.Cache::getDefaultDriver(), []));
+            $config = (array) config('cache.stores.'.Cache::getDefaultDriver(), []);
+            if (! $this->has((string) ($config['table'] ?? 'cache')) || ! $this->has((string) ($config['lock_table'] ?? 'cache_locks'))) {
+                return [0, 0];
+            }
+
+            return $this->thinDatabaseCache($store, $config);
         }
 
         $cache->flush();

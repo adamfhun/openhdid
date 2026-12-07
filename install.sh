@@ -12,6 +12,13 @@
 #   ./install.sh check  [--json] [--lang hu|en]       teljes ellenőrzés (a gép, a Docker, a .env …)
 #   ./install.sh fix    [--only ID[,ID…]] [--from MAPPA] [--lang hu|en] [--yes]   vezetett javítás
 #   ./install.sh report [--lang hu|en]                diagnosztikai csomag a mappában (nem tölt fel)
+#   ./install.sh upgrade [--version X.Y.Z] [--answers FÁJL] [--plan-only] [--yes --plan-hash H]
+#                [--from MAPPA --trust-from SHA256] [--install-dir MAPPA] [--lang hu|en]
+#                                                     vezetett frissítés egy későbbi kiadásra: terv,
+#                                                     jóváhagyás, mentés, csere, migráció, ellenőrzés
+#   ./install.sh upgrade --status | --resume | --rollback   megszakadt vagy visszavonandó frissítés
+#   ./install.sh upgrade doc [--since X.Y.Z] [--until X.Y.Z] [--changelog]
+#                                                     a kiadások frissítési teendői (Markdown)
 #   ./install.sh --help | --version
 #
 # Profilok: trial = kipróbálás (profil nélkül, önaláírt tanúsítvány, demóadat), 5k = egy gép,
@@ -42,14 +49,14 @@ set -euo pipefail
 umask 077
 
 # The release this script belongs to; the release process writes it (like OPENHDID_VERSION in env.example).
-OPENHDID_RELEASE=1.16.3
+OPENHDID_RELEASE=1.17.0
 
 DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
 SELF="$DIR/$(basename -- "$0")"
 cd "$DIR"
 # The installation's own .env decides the project, its files and profiles: variables exported
 # in the operator's shell would point every command below at another project or drop a profile.
-unset COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES
+unset COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES OPENHDID_ENV_FILE OPENHDID_DB_ENV_FILE
 
 STATE_DIR="$DIR/.install"
 RELEASE_BASE=https://github.com/adamfhun/openhdid/releases/download
@@ -127,6 +134,8 @@ die() {
         printf '%s\n' "$(msg g_error "$*")" >&2
     fi
     log_line "$(msg g_error "$*")"
+    # A guided upgrade that stops after a change names how to go on.
+    [[ ${UPG_RUNNING:-0} != 1 ]] || printf '%s\n' "$(msg u_stopped_next "$(upg_continue_command)")" >&2
     exit 2
 }
 aborted() { die "$(msg g_aborted)"; }
@@ -323,6 +332,7 @@ v_exempt() {
     done
 }
 v_choice_profile() { [[ $1 =~ ^[1-5]$ ]]; }
+v_upgrade_answer() { [[ $1 =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]]; }
 
 # The validator of every key an answers file may hold; anything else is refused.
 answer_validator() {
@@ -352,6 +362,7 @@ answer_validator() {
         K8S_NAMESPACE | K8S_INGRESS_NAMESPACE | K8S_STORAGE_CLASS) echo v_label ;;
         ADMIN_EMAIL) echo v_email_opt ;;
         ADMIN_NAME) echo v_text100 ;;
+        UPGRADE_*) [[ $1 =~ ^UPGRADE_[A-Z0-9_]+$ ]] && echo v_upgrade_answer ;;
         *) return 1 ;;
     esac
 }
@@ -1121,6 +1132,11 @@ lock_state() {
     if ! mkdir "$STATE_DIR/.lock" 2>/dev/null; then
         local pid stale=0
         pid=$(cat "$STATE_DIR/.lock/pid" 2>/dev/null || true)
+        # The upgrade hands over to the target's installer with exec: the same process, its own lock.
+        if [[ $pid == "$$" ]]; then
+            trap 'rm -rf "$STATE_DIR/.lock" "$STATE_DIR"/.tmp-* 2>/dev/null || true' EXIT
+            return 0
+        fi
         if [[ $pid =~ ^[0-9]+$ ]]; then
             ps -p "$pid" >/dev/null 2>&1 || stale=1
         elif [[ -n $(find "$STATE_DIR/.lock" -maxdepth 0 -mmin +1 2>/dev/null) ]]; then
@@ -4012,6 +4028,14 @@ check_run() {
         finding FILES-02 error files "$(msg c_files02_t .env)" "$(msg c_no_install "$DIR")" "$(msg c_no_install_a)" "$(doc_guide), 3." "" "./install.sh"
         return 0
     fi
+    # UPG-01: a guided upgrade that stopped after a change (install.sh upgrade): the check still runs
+    # (it only reads), the fix waits for the upgrade to end.
+    if [[ -f $STATE_DIR/upgrade/current && $COMMAND != upgrade ]]; then
+        local upg_run upg_step
+        upg_run=$(env_get "$STATE_DIR/upgrade/current" run 2>/dev/null || true)
+        upg_step=$(env_get "$STATE_DIR/upgrade/current" step 2>/dev/null || true)
+        finding UPG-01 error upgrade "$(msg c_upg01_t)" "$(msg c_upg01_d "${upg_run:-?}" "${upg_step:-?}")" "$(msg c_upg01_a)" "TROUBLESHOOTING.md 25." "" "./install.sh upgrade --status"
+    fi
     # The installer's own first step has just checked the host; the check after it does not repeat it.
     [[ $COMMAND == install ]] || check_host "$CK_KIND" warn
     if [[ $CK_KIND == 20k ]]; then
@@ -4647,6 +4671,7 @@ fix_FIX_UP() {
 cmd_fix() {
     local fix i status done_fixes=" " ids_seen=" " id func
     refuse_root
+    [[ ! -f $STATE_DIR/upgrade/current ]] || die "$(msg f_upgrade_in_progress)"
     [[ -z $FROM_DIR || -d $FROM_DIR ]] || die "$(msg i_from_missing "$FROM_DIR")"
     [[ -z $FROM_DIR ]] || FROM_DIR=$(cd -- "$FROM_DIR" && pwd -P)
     prepare_state_dir
@@ -4818,6 +4843,1904 @@ cmd_report() {
     say ""
     say "$(msg r_done "$dir/$name")"
     exit 0
+}
+
+# ===== upgrade ====================================================================================
+# The guided upgrade: from any released version to any later one, following the signed upgrade
+# manifest of the target release (upgrade.manifest, docs: UPGRADE.md). Nothing changes before the
+# plan is approved: the target's files are checked against its keyless-signed SHA256SUMS, the
+# candidate .env is built and checked with the new image, then quiesce, a checked backup, an
+# atomic file swap, the migration, start and a check. --status, --resume and --rollback handle an
+# interrupted or unwanted upgrade; the database and Valkey images never go back to older ones.
+# 1.17.0 runs the single-host roles (trial, 5k, 10k-single); two application hosts, the infra host
+# and Kubernetes get a written guide until 1.18.0.
+#
+# Exit codes: 0 done or already there, 1 refused before anything changed, 2 stopped after a change
+# (--status says where), 3 the approved plan hash differs, 5 a blocking manual step is needed.
+
+COSIGN_IMAGE=ghcr.io/sigstore/cosign/cosign:v3.1.6@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769
+RELEASE_WORKFLOW=https://github.com/adamfhun/openhdid/.github/workflows/release.yml@refs/tags/v
+RELEASE_ISSUER=https://token.actions.githubusercontent.com
+LATEST_BASE=https://github.com/adamfhun/openhdid/releases/latest/download
+
+UPG_MODE=run
+UPG_PLAN_ONLY=0
+UPG_PLAN_HASH=""
+UPG_TRUST_FROM=""
+UPG_HANDOFF=""
+UPG_INSTALL_DIR=""
+UPG_SINCE=""
+UPG_UNTIL=""
+UPG_INTERRUPTED=0
+UPG_DIR=""
+UPG_CUR=""
+RUN=""
+WORK=""
+SRC=""
+TGT=""
+LATEST=""
+PROJECT_NAME_LIVE=""
+
+# --- the manifest (format 1) ------------------------------------------------------------------
+# Parallel arrays (bash 3.2 has no associative ones): one entry per item of a release section.
+MF_FORMAT=""
+MF_OP=()
+MF_REL=()
+MF_ARGS=()
+MF_KEYS=()
+MF_TEXT=()
+REL_VER=()
+REL_KEYS=()
+ADV_VER=()
+ADV_ID=()
+ADV_SEV=()
+
+# A text ID as a variable name: ADFS-ORDER.legacy -> T_ADFS_ORDER__legacy_<lang>.
+mf_var() {
+    local id=${1//./__}
+    printf 'T_%s' "${id//-/_}"
+}
+
+# Reads a manifest: one item a line, "op arg… key=value… [-- text]"; never sourced or evaluated.
+mf_load() {
+    local file=$1 raw line op rest text tok args keys ver="" var
+    local -a toks
+    MF_FORMAT="" MF_OP=() MF_REL=() MF_ARGS=() MF_KEYS=() MF_TEXT=() REL_VER=() REL_KEYS=() ADV_VER=() ADV_ID=() ADV_SEV=()
+    while IFS= read -r raw || [[ -n $raw ]]; do
+        line=${raw#"${raw%%[![:space:]]*}"}
+        line=${line%"${line##*[![:space:]]}"}
+        [[ -z $line || $line == \#* ]] && continue
+        text=""
+        if [[ $line == *" -- "* ]]; then
+            text=${line#* -- }
+            line=${line%% -- *}
+        elif [[ $line == *" --" ]]; then
+            line=${line% --}
+        fi
+        op=${line%% *}
+        rest=""
+        [[ $line == *" "* ]] && rest=${line#* }
+        read -r -a toks <<<"$rest"
+        args=""
+        keys=" "
+        for tok in ${toks[@]+"${toks[@]}"}; do
+            if [[ $tok == *=* ]]; then keys="$keys$tok "; else args="$args $tok"; fi
+        done
+        args=${args# }
+        case $op in
+            format) MF_FORMAT=$args ;;
+            release)
+                ver=$args
+                REL_VER+=("$ver")
+                REL_KEYS+=("$keys")
+                ;;
+            text)
+                var="$(mf_var "${args%% *}")_${args#* }"
+                printf -v "$var" '%s' "$text"
+                ;;
+            advisory)
+                ADV_VER+=("${args%% *}")
+                ADV_ID+=("${args#* }")
+                ADV_SEV+=("$(kv "$keys" severity)")
+                ;;
+            *)
+                MF_OP+=("$op")
+                MF_REL+=("$ver")
+                MF_ARGS+=("$args")
+                MF_KEYS+=("$keys")
+                MF_TEXT+=("$text")
+                ;;
+        esac
+    done < "$file"
+    [[ $MF_FORMAT == 1 ]]
+}
+
+# The value of a key in a " key=value key=value " list (empty when it is not there).
+kv() {
+    local list=$1 key=$2 rest
+    [[ $list == *" $key="* ]] || return 0
+    rest=${list#*" $key="}
+    printf '%s' "${rest%% *}"
+}
+# The text of an ID in the chosen language (English when it has none).
+mf_t() {
+    local var
+    var="$(mf_var "$1")_${UI_LANG:-en}"
+    [[ -n ${!var-} ]] || var="$(mf_var "$1")_en"
+    printf '%s' "${!var-$1}"
+}
+# The keys of a release line, by version.
+rel_keys() {
+    local i=0
+    while [[ $i -lt ${#REL_VER[@]} ]]; do
+        [[ ${REL_VER[$i]} == "$1" ]] && { printf '%s' "${REL_KEYS[$i]}"; return 0; }
+        i=$((i + 1))
+    done
+    return 1
+}
+# X.Y.Z > X.Y.Z
+ver_gt() { [[ $1 != "$2" ]] && ver_ge "$1" "$2"; }
+# A version in the upgrade's path: newer than the source, not newer than the target.
+in_path() { ver_gt "$1" "$SRC" && ver_ge "$TGT" "$1"; }
+# The releases of the path, oldest first.
+path_releases() {
+    local v
+    for v in ${REL_VER[@]+"${REL_VER[@]}"}; do
+        in_path "$v" && printf '%s\n' "$v"
+    done
+    return 0
+}
+
+# --- output and refusal -------------------------------------------------------------------------
+
+# Refused before anything changed: exit 1 (die is 2: stopped after a change).
+upg_refuse() {
+    if [[ -t 2 ]]; then
+        printf '\033[31m%s\033[0m\n' "$(msg g_error "$*")" >&2
+    else
+        printf '%s\n' "$(msg g_error "$*")" >&2
+    fi
+    log_line "$(msg g_error "$*")"
+    [[ -z $WORK || ! -d $WORK || -f $UPG_CUR ]] || rm -rf "$WORK"
+    exit "${UPG_EXIT:-1}"
+}
+# Stopped after a change: the state file says where; --status, --resume and --rollback take over.
+upg_stop() {
+    say ""
+    say "$(msg g_error "$*")"
+    say "    $(msg u_stopped_next "$(upg_continue_command)")"
+    exit 2
+}
+
+# --- the state of a run -------------------------------------------------------------------------
+
+upg_paths() {
+    UPG_DIR="$STATE_DIR/upgrade"
+    UPG_CUR="$UPG_DIR/current"
+}
+# One key of the state file (current, or another given).
+upg_get() { env_get "${2:-$UPG_CUR}" "$1" 2>/dev/null || true; }
+# Writes one key of the state file atomically and on the disk.
+upg_set() {
+    local key=$1 value=$2 tmp="$UPG_CUR.tmp" line written=0
+    {
+        if [[ -f $UPG_CUR ]]; then
+            while IFS= read -r line || [[ -n $line ]]; do
+                if [[ $line == "$key="* ]]; then
+                    printf '%s=%s\n' "$key" "$value"
+                    written=1
+                else
+                    printf '%s\n' "$line"
+                fi
+            done < "$UPG_CUR"
+        fi
+        [[ $written == 1 ]] || printf '%s=%s\n' "$key" "$value"
+    } > "$tmp" || die "$(msg g_write_failed "$UPG_CUR")"
+    chmod 600 "$tmp"
+    upg_sync "$tmp"
+    mv -f "$tmp" "$UPG_CUR" || die "$(msg g_write_failed "$UPG_CUR")"
+    upg_sync "$UPG_CUR"
+}
+# Flushes a file (Linux: its file system) to the disk; an XFS power cut may otherwise leave a
+# freshly renamed file empty.
+upg_sync() {
+    if [[ $(uname -s) == Linux ]]; then sync -f "$1" 2>/dev/null || sync; else sync; fi
+}
+UPG_STEPS="approved quiesced backed_up swapped locks_cleared stores_recreated migrated started checked finished"
+upg_step_index() {
+    local i=0 step
+    for step in $UPG_STEPS; do
+        [[ $step == "$1" ]] && { printf '%s' "$i"; return 0; }
+        i=$((i + 1))
+    done
+    printf -- '-1'
+}
+# Whether a step of the run is done (it comes at or before the recorded one).
+upg_step_done() {
+    local current
+    current=$(upg_get step)
+    [[ -n $current ]] || return 1
+    [[ $(upg_step_index "$1") -le $(upg_step_index "$current") ]]
+}
+# How to go on with an interrupted run: before the file swap the target's installer of the work
+# folder (the installation's own may be an older one without "upgrade"), after it ./install.sh.
+upg_continue_command() {
+    local run
+    run=$(upg_get run)
+    if [[ -n $run && -f $UPG_DIR/$run/dl/install.sh ]] && ! upg_step_done swapped; then
+        printf 'bash %s upgrade --install-dir %s --status' "$UPG_DIR/$run/dl/install.sh" "$DIR"
+    else
+        printf './install.sh upgrade --status'
+    fi
+}
+
+# --- download and authenticity --------------------------------------------------------------------
+
+# One release file into a folder: --from takes the local folder (the release layout or a tree).
+upg_fetch() {
+    local version=$1 name=$2 target=$3 base url
+    if [[ -n $FROM_DIR ]]; then
+        local source
+        source=$(from_source "$name") || return 1
+        cp "$source" "$target"
+        return
+    fi
+    base="$RELEASE_BASE/v$version"
+    [[ $version == latest ]] && base=$LATEST_BASE
+    url="$base/$name"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --proto '=https' -o "$target" "$url" </dev/null
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$target" "$url" </dev/null
+    else
+        upg_refuse "$(msg g_no_downloader)"
+    fi
+}
+
+# The release files of a version into a folder, every one checked against its SHA256SUMS, and the
+# SHA256SUMS against its keyless signature (the release workflow of that very tag): online the
+# signature is required; --from takes a SHA256SUMS whose hash the operator gives (--trust-from).
+upg_download() {
+    local version=$1 dl=$2 names=$3 name expected actual sums
+    mkdir -p "$dl" || upg_refuse "$(msg g_write_failed "$dl")"
+    chmod 700 "$dl"
+    upg_fetch "$version" SHA256SUMS "$dl/SHA256SUMS" 2>/dev/null || upg_refuse "$(msg u_download_failed SHA256SUMS "$version")"
+    sums="$dl/SHA256SUMS"
+    if [[ -n $FROM_DIR ]]; then
+        [[ -n $UPG_TRUST_FROM ]] || upg_refuse "$(msg u_from_needs_trust)"
+        [[ $(sha_of "$sums") == "$UPG_TRUST_FROM" ]] || upg_refuse "$(msg u_from_trust_mismatch "$(sha_of "$sums")")"
+        info "$(msg u_trusted_sums "$UPG_TRUST_FROM")"
+    else
+        upg_fetch "$version" SHA256SUMS.sigstore.json "$dl/SHA256SUMS.sigstore.json" 2>/dev/null || upg_refuse "$(msg u_download_failed SHA256SUMS.sigstore.json "$version")"
+        upg_verify_signature "$dl" "$version"
+    fi
+    for name in $names; do
+        upg_fetch "$version" "$name" "$dl/$name" 2>/dev/null || upg_refuse "$(msg u_download_failed "$name" "$version")"
+        expected=$(sum_of "$sums" "$name") || upg_refuse "$(msg g_sum_missing "$name")"
+        actual=$(sha_of "$dl/$name")
+        [[ $actual == "$expected" ]] || upg_refuse "$(msg g_sum_mismatch "$name")"
+    done
+}
+
+# cosign verify-blob in its pinned image: the public files only, in a folder the image's user can
+# read (755/644), never the installation folder; the certificate must name the release workflow
+# of this very tag. The image comes over the Docker daemon's proxy, Sigstore over HTTPS_PROXY.
+upg_verify_signature() {
+    local dl=$1 version=$2 verify="$1/verify" out
+    rm -rf "$verify"
+    if ! { mkdir "$verify" && cp "$dl/SHA256SUMS" "$dl/SHA256SUMS.sigstore.json" "$verify/"; }; then
+        upg_refuse "$(msg g_write_failed "$verify")"
+    fi
+    chmod 755 "$dl" "$verify"
+    chmod 644 "$verify"/*
+    if ! out=$(dk run --rm --read-only --tmpfs /tmp -e HOME=/tmp -e HTTPS_PROXY -e NO_PROXY -v "$verify:/w:ro" "$COSIGN_IMAGE" \
+        verify-blob --bundle /w/SHA256SUMS.sigstore.json \
+        --certificate-identity "$RELEASE_WORKFLOW$version" --certificate-oidc-issuer "$RELEASE_ISSUER" /w/SHA256SUMS 2>&1); then
+        log_line "$out"
+        upg_refuse "$(msg u_signature_failed "$version" "$(last_lines "$out" 3)")"
+    fi
+    chmod 700 "$dl"
+    rm -rf "$verify"
+    info "$(msg u_signature_ok "$version")"
+}
+
+# The target: --version, else the latest release (release.txt behind the latest-release redirect,
+# confirmed by its signed SHA256SUMS).
+upg_select_target() {
+    local probe
+    if [[ -n $VERSION_OPT ]]; then
+        TGT=$VERSION_OPT
+        v_semver "$TGT" || upg_refuse "$(msg u_bad_version "$TGT")"
+        return 0
+    fi
+    if [[ -n $FROM_DIR ]]; then
+        TGT=$(env_get "$(from_source release.txt 2>/dev/null || printf /dev/null)" version 2>/dev/null || true)
+        [[ -n $TGT ]] || TGT=$(env_get "$(from_source env.example 2>/dev/null || printf /dev/null)" OPENHDID_VERSION 2>/dev/null || true)
+    else
+        probe=$(mktemp "$STATE_DIR/.tmp-release.XXXXXX")
+        upg_fetch latest release.txt "$probe" 2>/dev/null || upg_refuse "$(msg u_download_failed release.txt latest)"
+        TGT=$(env_get "$probe" version || true)
+        rm -f "$probe"
+    fi
+    v_semver "${TGT:-}" || upg_refuse "$(msg u_no_target)"
+}
+
+# --- versions and hand-over -----------------------------------------------------------------------
+
+# The installation's version: the .env's OPENHDID_VERSION, a release number (an image built
+# outside the release, 0.0.0-dev, is not one), which the running web container must agree with.
+upg_versions() {
+    local env_version running="" status fixed advisory_block i
+    env_version=$(ev OPENHDID_VERSION)
+    if ! v_semver "$env_version" || [[ $env_version == *-* ]]; then
+        upg_refuse "$(msg u_source_not_release "${env_version:-?}")"
+    fi
+    SRC=$env_version
+    if [[ -n ${CKS_web:-} ]]; then
+        running=${CKS_web##*|}
+        running=${running##*:}
+        if [[ $running != "$SRC" ]]; then
+            upg_refuse "$(msg u_source_mismatch "$SRC" "$running")"
+        fi
+    fi
+    rel_keys "$SRC" >/dev/null || upg_refuse "$(msg u_source_unknown "$SRC")"
+    if [[ $SRC == "$TGT" ]]; then
+        say "$(msg u_already "$TGT")"
+        rm -rf "$WORK"
+        exit 0
+    fi
+    ver_gt "$TGT" "$SRC" || upg_refuse "$(msg u_target_older "$TGT" "$SRC")"
+    # The status and the late advisories come from the newest signed manifest.
+    status=$(kv "$UPG_STATUS_KEYS" status)
+    fixed=$(kv "$UPG_STATUS_KEYS" fixed_by)
+    [[ $status == published ]] || upg_refuse "$(msg u_target_not_published "$TGT" "${status:-?}" "${fixed:-$LATEST}")"
+    advisory_block=""
+    i=0
+    while [[ $i -lt ${#UPG_ADV[@]} ]]; do
+        if [[ ${UPG_ADV[$i]} == "$TGT|block|"* ]]; then
+            advisory_block="$advisory_block ${UPG_ADV[$i]#"$TGT|block|"}"
+        elif [[ ${UPG_ADV[$i]} == "$TGT|"* ]]; then
+            warn "${UPG_ADV[$i]#"$TGT|"*|}"
+        fi
+        i=$((i + 1))
+    done
+    [[ -z $advisory_block ]] || upg_refuse "$(msg u_target_blocked "$TGT" "${advisory_block# }")"
+    info "$(msg u_versions "$SRC" "$TGT" "$(path_releases | tr '\n' ' ')")"
+}
+
+# The target's own installer leads: the running one checked the signature and the hash of the
+# target's install.sh and hands over with exec (the same process, so the lock stays its own).
+upg_handoff() {
+    local expected
+    expected=$(sum_of "$WORK/dl/SHA256SUMS" install.sh) || upg_refuse "$(msg g_sum_missing install.sh)"
+    [[ $(sha_of "$SELF") == "$expected" ]] && return 0
+    [[ -z $UPG_HANDOFF ]] || upg_refuse "$(msg u_handoff_loop)"
+    info "$(msg u_handoff "$TGT")"
+    log_line "handoff: exec $WORK/dl/install.sh"
+    chmod 700 "$WORK/dl/install.sh"
+    exec bash "$WORK/dl/install.sh" upgrade --install-dir "$DIR" --handoff "$RUN" ${UPG_ARGS[@]+"${UPG_ARGS[@]}"}
+}
+
+# Two application hosts, the infra host and Kubernetes: the guided upgrade of these comes with 1.18.0;
+# until then the run writes the target's upgrade items as a guide and changes nothing.
+upg_guide_only() {
+    local guide="$UPG_DIR/utmutato-$SRC-$TGT.txt"
+    {
+        printf '%s\n\n' "$(msg u_guide_header "$SRC" "$TGT" "$(ck_label)")"
+        upg_doc_text "$SRC" "$TGT"
+    } > "$guide" || upg_refuse "$(msg g_write_failed "$guide")"
+    chmod 600 "$guide"
+    UPG_EXIT=1
+    upg_refuse "$(msg u_guide_only "$(ck_label)" "$guide")"
+}
+
+# --- the host and the installation as they are -------------------------------------------------
+
+# The check of the installation as it is: its errors stop the upgrade (but those the path's
+# "check … accepted" items expect), SVC-03 too (the containers do not run these files: another
+# project, a manual change); the web service must run (its image tells the version).
+upg_prechecks() {
+    local i accepted=" " blocking="" need_mb free_mb docker_root size arch requires
+    i=0
+    while [[ $i -lt ${#MF_OP[@]} ]]; do
+        if [[ ${MF_OP[$i]} == check && $(kv "${MF_KEYS[$i]}" severity) == accepted ]] && in_path "${MF_REL[$i]}"; then
+            accepted="$accepted${MF_ARGS[$i]} "
+        fi
+        i=$((i + 1))
+    done
+    i=0
+    while [[ $i -lt ${#F_ID[@]} ]]; do
+        if [[ ( ${F_SEV[$i]} == error || ${F_ID[$i]} == SVC-03 ) && $accepted != *" ${F_ID[$i]} "* ]]; then
+            blocking="$blocking"$'\n'"      ${F_ID[$i]}: ${F_TITLE[$i]}"
+        fi
+        i=$((i + 1))
+    done
+    [[ -z $blocking ]] || upg_refuse "$(msg u_check_blocks "$blocking")"
+    in_words web "$CK_RUNNING" || upg_refuse "$(msg u_web_not_running)"
+    # Disk: the backup (the last one's size, 1.2 times, at least 500 MB) in the folder, the image on the Docker root.
+    need_mb=500
+    local last
+    last=$(find "$DIR/backup" -mindepth 1 -maxdepth 1 -type d ! -name '.*' 2>/dev/null | sort | tail -n 1 || true)
+    if [[ -n $last ]]; then
+        size=$(du -sk "$last" 2>/dev/null | cut -f1)
+        [[ $size =~ ^[0-9]+$ ]] && need_mb=$((size * 12 / 10240 + 500))
+    fi
+    free_mb=$(disk_free_mb "$DIR")
+    [[ -z $free_mb || $free_mb -ge $need_mb ]] || upg_refuse "$(msg u_disk_folder "$free_mb" "$need_mb" "$DIR")"
+    docker_root=$(dk info --format '{{.DockerRootDir}}' 2>/dev/null || true)
+    arch=$(dk info --format '{{.Architecture}}' 2>/dev/null || true)
+    case $arch in x86_64 | amd64) arch=amd64 ;; aarch64 | arm64) arch=arm64 ;; esac
+    size=$(env_get "$WORK/dl/release.txt" "image_size_mb.$arch" 2>/dev/null || true)
+    if [[ -n $docker_root && $size =~ ^[0-9]+$ ]]; then
+        free_mb=$(disk_free_mb "$docker_root")
+        [[ -z $free_mb || $free_mb -ge $((size + 1024)) ]] || upg_refuse "$(msg u_disk_docker "$free_mb" "$((size + 1024))" "$docker_root")"
+    fi
+    # The path's requirements: the Compose version and the host memory of the profile.
+    i=0
+    while [[ $i -lt ${#MF_OP[@]} ]]; do
+        if [[ ${MF_OP[$i]} == requires ]] && in_path "${MF_REL[$i]}"; then
+            requires=$(kv "${MF_KEYS[$i]}" compose)
+            if [[ -n $requires ]] && ! ver_ge "$(compose_version)" "$requires"; then
+                upg_refuse "$(msg u_requires_compose "$requires" "$(compose_version)")"
+            fi
+            requires=$(kv "${MF_KEYS[$i]}" "mem_gb.$CK_PROFILE")
+            if [[ -n $requires ]]; then
+                free_mb=$(host_mem_mb)
+                [[ -z $free_mb || $free_mb -ge $((requires * 1024 - 512)) ]] || warn "$(msg u_requires_memory "$CK_PROFILE" "$requires" "$((free_mb / 1024))")"
+            fi
+        fi
+        i=$((i + 1))
+    done
+    if [[ -n ${SSH_CONNECTION:-} && -z ${TMUX:-} && -z ${STY:-} ]]; then
+        warn "$(msg u_ssh_no_tmux)"
+    fi
+    done_ "$(msg u_prechecks_ok "$(findings_count warning)")"
+}
+
+# --- detectors (upgrade.manifest: detect=) --------------------------------------------------------
+
+lv() { env_get .env "$1" 2>/dev/null || true; }
+falsy() { [[ $1 == false || $1 == 0 || $1 == off || $1 == no ]]; }
+uses_redis() { [[ $(lv SESSION_DRIVER) == redis || $(lv CACHE_STORE) == redis || $(lv QUEUE_CONNECTION) == redis ]]; }
+upg_detect() {
+    local detector=$1 key value
+    case $detector in
+        bundled_valkey) [[ ,$(lv COMPOSE_PROFILES | tr -d ' '), == *,redis,* ]] ;;
+        external_valkey) uses_redis && ! upg_detect bundled_valkey ;;
+        external_valkey_without_password) upg_detect external_valkey && [[ -z $(lv REDIS_PASSWORD) && -z $(lv REDIS_PASSWORD_FILE) ]] ;;
+        external_db) [[ ,$(lv COMPOSE_PROFILES | tr -d ' '), != *,db,* ]] ;;
+        database_stores) [[ $(lv SESSION_DRIVER) == database || $(lv CACHE_STORE) == database || $(lv QUEUE_CONNECTION) == database ]] ;;
+        db_secret_file) [[ -n $(env_get db.env DB_PASSWORD_FILE 2>/dev/null || true)$(env_get db.env MARIADB_ROOT_PASSWORD_FILE 2>/dev/null || true)$(env_get db.env DB_USERNAME_FILE 2>/dev/null || true) ]] ;;
+        adfs_configured) [[ -n $(lv USER_ADFS_CLIENT_ID)$(lv CLIENT_ADFS_CLIENT_ID) ]] ;;
+        smtp_without_tls) [[ $(lv MAIL_MAILER) == smtp && $(lv MAIL_SCHEME) != smtps ]] && ! falsy "$(lv MAIL_REQUIRE_TLS)" ;;
+        container_proxy_env)
+            local id env
+            id=$(dc ps -q web 2>/dev/null || true)
+            [[ -n $id ]] || return 1
+            env=$(dk inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" 2>/dev/null || true)
+            [[ $env == *HTTP_PROXY=?* || $env == *HTTPS_PROXY=?* || $env == *http_proxy=?* || $env == *https_proxy=?* ]]
+            ;;
+        single_source_address) docker_rootless || [[ $(lv OPENHDID_TLS) == off && -z $(lv TRUSTED_PROXIES) ]] ;;
+        tls_off) [[ $(lv OPENHDID_TLS) == off ]] ;;
+        profile_none_production) [[ -z $(lv COMPOSE_FILE) && $(lv APP_ENV) == production ]] ;;
+        empty_security_switch)
+            for key in SESSION_SECURE_COOKIE SESSION_HTTP_ONLY HDID_CSP_ENABLED HDID_SSO_REQUIRE_SUBJECT CLIENT_LOGIN_REQUIRE_EMD; do
+                env_has .env "$key" && [[ -z $(lv "$key") ]] && return 0
+            done
+            return 1
+            ;;
+        override_present) [[ -f compose.override.yaml || -n $(upg_own_files) ]] ;;
+        empty:*) key=${detector#empty:}; env_has .env "$key" && [[ -z $(lv "$key") ]] ;;
+        production_empty:*) key=${detector#production_empty:}; [[ $(lv APP_ENV) == production && -z $(lv "$key") && -z $(lv "${key}_FILE") ]] ;;
+        production_false:*) key=${detector#production_false:}; [[ $(lv APP_ENV) == production ]] && falsy "$(lv "$key")" ;;
+        value:*) key=${detector#value:}; value=${key#*=}; key=${key%%=*}; [[ $(lv "$key") == "$value" ]] ;;
+        *) upg_refuse "$(msg u_unknown_detector "$detector")" ;;
+    esac
+}
+
+# The operator's own Compose files of COMPOSE_FILE (not the release's), one a line.
+upg_own_files() {
+    local value item
+    value=$(lv COMPOSE_FILE)
+    local IFS=:
+    for item in $value; do
+        case $item in
+            '' | compose.yaml | profiles/*) continue ;;
+        esac
+        printf '%s\n' "$item"
+    done
+    return 0
+}
+
+# --- the candidate .env (the env items of the path) ----------------------------------------------
+
+# What the live env file must not hold: the upgrade reads it line by line and writes it back, and
+# a CRLF, a key twice or an "export " would be read otherwise by Compose and by the image.
+# shellcheck disable=SC2094 # the file is only read; its name appears in the messages
+upg_env_lint() {
+    local file=$1 line key seen=" " twice="" n=0
+    [[ -f $file ]] || return 0
+    while IFS= read -r line || [[ -n $line ]]; do
+        n=$((n + 1))
+        [[ $line != *$'\r' ]] || upg_refuse "$(msg u_env_crlf "$file" "$n")"
+        [[ $line != "export "* ]] || upg_refuse "$(msg u_env_export "$file" "$n")"
+        if [[ $line =~ $ENV_KEY_RE ]]; then
+            key=${BASH_REMATCH[1]}
+            [[ $seen != *" $key "* ]] || twice="$twice $key"
+            seen="$seen$key "
+            if [[ $line == "$key=\""*\\* ]]; then
+                warn "$(msg u_env_backslash "$file" "$key")"
+            fi
+        fi
+    done < "$file"
+    [[ -z $twice ]] || upg_refuse "$(msg u_env_twice "$file" "${twice# }")"
+}
+
+ENV_PLAN=()
+ENV_APPEND=""
+upg_plan_env() { ENV_PLAN+=("$*"); }
+
+# Appends a key with its comment block from the target's example (once); the active line gets the
+# given value, or is commented out (active=no, a secret file beside it).
+UPG_EX_LOADED=""
+upg_env_append_block() {
+    local key=$1 value=$2 mode=$3 example=$4 line out=""
+    if [[ $UPG_EX_LOADED != "$example" ]]; then
+        EX_LINES=()
+        while IFS= read -r line || [[ -n $line ]]; do EX_LINES+=("$line"); done < "$example"
+        UPG_EX_LOADED=$example
+    fi
+    EX_BLOCK=""
+    EX_EMITTED=" "
+    if ! ex_block "$key"; then
+        EX_BLOCK="$key="$'\n'
+    fi
+    while IFS= read -r line; do
+        if [[ $line == "$key="* ]]; then
+            case $mode in
+                comment) line="# $line" ;;
+                value) line=$(env_line "$key" "$value") ;;
+            esac
+        fi
+        out="$out$line"$'\n'
+    done <<<"${EX_BLOCK%$'\n'}"
+    ENV_APPEND="$ENV_APPEND$out"
+}
+
+# Whether the key has a line in the file, active (KEY=) or as a commented sample (# KEY=).
+env_mentions() {
+    local line re="^# ?$2="
+    [[ -f $1 ]] || return 1
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ $line == "$2="* || $line =~ $re ]] && return 0
+    done < "$1"
+    return 1
+}
+
+# The env items of the path applied to one env file (.env or db.env) into the stage: a key is added
+# from the target's example, renamed with its value, commented out with a date, or its old default
+# replaced only when the value is byte for byte that default; nothing else changes.
+upg_env_stage() {
+    local live=$1 example=$2 out=$3 file=$4 i op key keys text value mode alias old to note opfile
+    env_reset
+    ENV_APPEND=""
+    UNSET_NOTE=$(msg u_env_unset_note "$TGT" "$(date +%Y-%m-%d)")
+    RENDER_NOTE=$(msg u_env_block "$TGT" "$(date +%Y-%m-%d)")
+    [[ $file != env ]] || env_set OPENHDID_VERSION "$TGT"
+    i=0
+    while [[ $i -lt ${#MF_OP[@]} ]]; do
+        op=${MF_OP[$i]}
+        keys=${MF_KEYS[$i]}
+        opfile=$(kv "$keys" file)
+        if [[ $op != env.* ]] || ! in_path "${MF_REL[$i]}" || [[ ${opfile:-env} != "$file" ]]; then
+            i=$((i + 1))
+            continue
+        fi
+        key=${MF_ARGS[$i]%% *}
+        text=${MF_TEXT[$i]}
+        value=
+        [[ -z $(kv "$keys" detect) ]] || [[ $op == env.secret ]] || upg_detect "$(kv "$keys" detect)" || { i=$((i + 1)); continue; }
+        case $op in
+            env.add)
+                if env_mentions "$live" "$key" || [[ $ENV_APPEND == *$'\n'"$key="* || $ENV_APPEND == "$key="* || $ENV_APPEND == *"# $key="* ]]; then
+                    i=$((i + 1))
+                    continue
+                fi
+                alias=$(kv "$keys" alias)
+                mode=example
+                note=$(msg u_env_added "$key")
+                if [[ $(kv "$keys" active) == no ]]; then
+                    note=$(msg u_env_added_sample "$key")
+                elif [[ $(kv "$keys" value) == @computed:profile ]]; then
+                    value=$(upg_profile_files)
+                    if [[ -z $value ]]; then
+                        mode=comment
+                        note=$(msg u_env_profile_none "$key")
+                    else
+                        mode=value
+                        note=$(msg u_env_profile "$key" "$value")
+                    fi
+                elif [[ -n $alias && -n $(env_get "$live" "$alias" 2>/dev/null || true) ]]; then
+                    value=$(env_get "$live" "$alias")
+                    mode=value
+                    note=$(msg u_env_alias "$key" "$alias")
+                elif [[ $(kv "$keys" unless_file) == yes && -n $(env_get "$live" "${key}_FILE" 2>/dev/null || true) ]]; then
+                    mode=comment
+                    note=$(msg u_env_unless_file "$key")
+                fi
+                upg_env_append_block "$key" "${value:-}" "$mode" "$example"
+                upg_plan_env "$note"
+                ;;
+            env.remove)
+                if env_has "$live" "$key"; then
+                    UNSET_KEYS="$UNSET_KEYS$key "
+                    upg_plan_env "$(msg u_env_removed "$key")"
+                fi
+                ;;
+            env.rename)
+                local new=${MF_ARGS[$i]#* } old_value new_value
+                if env_has "$live" "$key"; then
+                    old_value=$(env_get "$live" "$key")
+                    new_value=$(env_get "$live" "$new" 2>/dev/null || true)
+                    if [[ -n $new_value && $new_value != "$old_value" ]]; then
+                        upg_decision_needed "RENAME_$new" "$(msg u_env_rename_conflict "$key" "$new")" "old,new" new
+                        [[ $(upg_answer "RENAME_$new") == old ]] && env_set "$new" "$old_value"
+                    else
+                        env_set "$new" "$old_value"
+                    fi
+                    UNSET_KEYS="$UNSET_KEYS$key "
+                    upg_plan_env "$(msg u_env_renamed "$key" "$new")"
+                fi
+                ;;
+            env.default)
+                old=$text
+                to=$(kv "$keys" to)
+                if env_has "$live" "$key"; then
+                    value=$(env_get "$live" "$key")
+                    if [[ $value == "$old" ]]; then
+                        case $to in
+                            @comment) UNSET_KEYS="$UNSET_KEYS$key "; upg_plan_env "$(msg u_env_default_comment "$key" "$old")" ;;
+                            @empty) env_set "$key" ""; upg_plan_env "$(msg u_env_default_empty "$key" "$old")" ;;
+                            =*) env_set "$key" "${to#=}"; upg_plan_env "$(msg u_env_default_value "$key" "$old" "${to#=}")" ;;
+                        esac
+                    else
+                        upg_plan_env "$(msg u_env_default_own "$key" "$(upg_shown "$key" "$value")" "$old")"
+                        UPG_WARNINGS+=("$(msg u_env_default_own "$key" "$(upg_shown "$key" "$value")" "$old")")
+                    fi
+                fi
+                ;;
+            env.secret)
+                if upg_detect "$(kv "$keys" detect)" && [[ -z $(env_get "$live" "$key" 2>/dev/null || true) && -z $(env_get "$live" "${key}_FILE" 2>/dev/null || true) ]]; then
+                    value=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+                    [[ $value =~ ^[0-9a-f]{48}$ ]] || upg_refuse "$(msg g_secret_failed)"
+                    env_set "$key" "$value"
+                    upg_plan_env "$(msg u_env_secret "$key" "${#value}" "$(kv "$keys" recreate)")"
+                    local service
+                    for service in $(kv "$keys" recreate | tr ',' ' '); do upg_recreate_add "$service"; done
+                fi
+                ;;
+        esac
+        i=$((i + 1))
+    done
+    # The chosen options of the decisions (option … set=KEY -- value).
+    if [[ $file == env ]]; then
+        local id
+        i=0
+        while [[ $i -lt ${#MF_OP[@]} ]]; do
+            if [[ ${MF_OP[$i]} == option ]] && in_path "${MF_REL[$i]}"; then
+                id=${MF_ARGS[$i]%% *}
+                if [[ $(upg_answer "$id") == "${MF_ARGS[$i]#* }" && -n $(kv "${MF_KEYS[$i]}" set) ]]; then
+                    env_set "$(kv "${MF_KEYS[$i]}" set)" "${MF_TEXT[$i]}"
+                    upg_plan_env "$(msg u_env_option "$(kv "${MF_KEYS[$i]}" set)" "$(upg_shown "$(kv "${MF_KEYS[$i]}" set)" "${MF_TEXT[$i]}")" "$id")"
+                fi
+            fi
+            i=$((i + 1))
+        done
+    fi
+    cp "$live" "$out.src" || upg_refuse "$(msg g_write_failed "$out")"
+    chmod 600 "$out.src"
+    env_render "$out.src" "$out"
+    rm -f "$out.src"
+    if [[ -n $ENV_APPEND ]]; then
+        printf '\n# --- %s ---\n%s' "$RENDER_NOTE" "$ENV_APPEND" >> "$out" || upg_refuse "$(msg g_write_failed "$out")"
+    fi
+    chmod 600 "$out"
+}
+
+# A value as the plan may show it: a secret only as "set, length N".
+upg_shown() {
+    local key=$1 value=$2
+    if [[ $key =~ (_PASSWORD|_SECRET|_TOKEN|_KEY|_API_KEY)$ || $key == *_HMAC_* || $key == *PROXY* ]]; then
+        if [[ -z $value ]]; then msg u_secret_empty; else msg u_secret_set "${#value}"; fi
+    else
+        printf '%s' "${value:-$(msg u_value_empty)}"
+    fi
+}
+
+# The usage profile's Compose files for COMPOSE_FILE of an installation without one: the PROFILE
+# decision of 1.7.0 (production), else none (a trial).
+upg_profile_files() {
+    case $(upg_answer PROFILE) in
+        5k) printf 'compose.yaml:profiles/5k/compose.yaml' ;;
+        10k-single) printf 'compose.yaml:profiles/10k/single.yaml' ;;
+        *) printf '' ;;
+    esac
+}
+
+UPG_RECREATE=""
+upg_recreate_add() { [[ " $UPG_RECREATE " == *" $1 "* ]] || UPG_RECREATE="${UPG_RECREATE:+$UPG_RECREATE }$1"; }
+UPG_WARNINGS=()
+
+# --- decisions and acknowledgements -------------------------------------------------------------
+
+# An ID as an answers-file key: MAIL-STARTTLS -> UPGRADE_MAIL_STARTTLS, ACK_DEMO-DATA -> UPGRADE_ACK_DEMO_DATA.
+upg_key() {
+    local id=${1//./__}
+    id=${id//-/_}
+    printf 'UPGRADE_%s' "$id"
+}
+upg_answer() {
+    local var
+    var="A_$(upg_key "$1")"
+    printf '%s' "${!var-}"
+}
+UPG_MISSING=()
+UPG_ANSWERS=()
+# A choice the plan needs: the answers file's, else the operator's (a menu with the options and
+# their texts); in a run without a terminal or with --yes it is listed as missing.
+upg_decision_needed() {
+    local id=$1 question=$2 options=$3 default=$4 var answer option n tries=0 label
+    var="A_$(upg_key "$id")"
+    answer=${!var-}
+    if [[ -n $answer ]]; then
+        [[ ,$options, == *",$answer,"* ]] || upg_refuse "$(msg u_answer_invalid "$(upg_key "$id")" "$answer" "${options//,/ | }")"
+        UPG_ANSWERS+=("$(upg_key "$id")=$answer")
+        return 0
+    fi
+    if [[ $YES == 1 || ! -t 0 ]]; then
+        UPG_MISSING+=("$(upg_key "$id")=$default   # ${options//,/|}: $question")
+        return 0
+    fi
+    say ""
+    say "    $question"
+    n=0
+    for option in ${options//,/ }; do
+        n=$((n + 1))
+        label=$(mf_t "$id.$option")
+        [[ $label != "$id.$option" ]] || label=$(msg "u_opt_$option")
+        say "      $n) $option – $label$([[ $option == "$default" ]] && printf ' %s' "$(msg u_default_mark)")"
+    done
+    while :; do
+        printf '    %s ' "$(msg u_choice_prompt "$n")"
+        read_answer answer || aborted
+        [[ -n $answer ]] || answer=$default
+        if [[ $answer =~ ^[0-9]+$ && $answer -ge 1 && $answer -le $n ]]; then
+            answer=$(tr ',' '\n' <<<"$options" | sed -n "${answer}p")
+        fi
+        if [[ ,$options, == *",$answer,"* ]]; then
+            printf -v "$var" '%s' "$answer"
+            UPG_ANSWERS+=("$(upg_key "$id")=$answer")
+            return 0
+        fi
+        tries=$((tries + 1))
+        [[ $tries -lt 5 ]] || aborted
+    done
+}
+# A manual step or a changed behaviour the operator must acknowledge before the run.
+upg_ack_needed() {
+    local id=$1 text=$2 var
+    var="A_$(upg_key "ACK-$id")"
+    if [[ ${!var-} == yes ]]; then
+        UPG_ANSWERS+=("$(upg_key "ACK-$id")=yes")
+        return 0
+    fi
+    if [[ $YES == 1 || ! -t 0 ]]; then
+        UPG_MISSING+=("$(upg_key "ACK-$id")=yes   # $text")
+        return 0
+    fi
+    say ""
+    say "    $(msg u_ack_intro "$id")"
+    say "    $text"
+    ask_yes_no "$(msg u_ack_q)" n || aborted
+    printf -v "$var" '%s' yes
+    UPG_ANSWERS+=("$(upg_key "ACK-$id")=yes")
+}
+
+UPG_BEFORE=()
+UPG_AFTER=()
+UPG_EXTERNAL=()
+UPG_NOTES=()
+UPG_BLOCKS=()
+UPG_FIXES=""
+UPG_EXTRA_DOWNTIME=restart
+UPG_EXTRA_SIGNOUT=none
+
+# The behaviours and decisions of the path, from the host-side detectors.
+upg_decisions() {
+    local i op id keys detector active=" " decide options default j
+    i=0
+    while [[ $i -lt ${#MF_OP[@]} ]]; do
+        if [[ ${MF_OP[$i]} == behavior ]] && in_path "${MF_REL[$i]}"; then
+            id=${MF_ARGS[$i]}
+            keys=${MF_KEYS[$i]}
+            if upg_detect "$(kv "$keys" detect)"; then
+                decide=$(kv "$keys" decide)
+                if [[ -n $decide ]]; then
+                    active="$active$decide "
+                else
+                    UPG_NOTES+=("$(mf_t "$id")")
+                    upg_ack_needed "$id" "$(mf_t "$id")"
+                fi
+            fi
+        fi
+        i=$((i + 1))
+    done
+    i=0
+    while [[ $i -lt ${#MF_OP[@]} ]]; do
+        op=${MF_OP[$i]}
+        keys=${MF_KEYS[$i]}
+        if [[ $op == decide ]] && in_path "${MF_REL[$i]}"; then
+            id=${MF_ARGS[$i]}
+            detector=$(kv "$keys" detect)
+            local referred=0
+            j=0
+            while [[ $j -lt ${#MF_OP[@]} ]]; do
+                [[ ${MF_OP[$j]} == behavior && $(kv "${MF_KEYS[$j]}" decide) == "$id" ]] && referred=1
+                j=$((j + 1))
+            done
+            if [[ $active == *" $id "* ]] || { [[ -n $detector ]] && upg_detect "$detector"; } || [[ $referred == 0 && -z $detector ]]; then
+                options=$(kv "$keys" options)
+                default=$(kv "$keys" default)
+                upg_decision_needed "$id" "$(mf_t "$id")" "$options" "$default"
+            fi
+        fi
+        i=$((i + 1))
+    done
+    # What the chosen options do beyond a key: stop, a guided fix after the upgrade, more downtime.
+    i=0
+    while [[ $i -lt ${#MF_OP[@]} ]]; do
+        if [[ ${MF_OP[$i]} == option ]] && in_path "${MF_REL[$i]}" && [[ $(upg_answer "${MF_ARGS[$i]%% *}") == "${MF_ARGS[$i]#* }" ]]; then
+            keys=${MF_KEYS[$i]}
+            [[ $(kv "$keys" stop) != yes ]] || upg_refuse "$(msg u_option_stop "${MF_ARGS[$i]%% *}")"
+            [[ -z $(kv "$keys" fix) ]] || UPG_FIXES="$UPG_FIXES $(kv "$keys" fix)"
+            [[ -z $(kv "$keys" downtime) ]] || UPG_EXTRA_DOWNTIME=$(downtime_max "$UPG_EXTRA_DOWNTIME" "$(kv "$keys" downtime)")
+            [[ -z $(kv "$keys" signout) ]] || UPG_EXTRA_SIGNOUT=$(kv "$keys" signout)
+        fi
+        i=$((i + 1))
+    done
+}
+
+# The manual steps and notes of the path; the probes (P_<id>) are in by now.
+upg_manuals() {
+    local i op id keys detector probe var when
+    i=0
+    while [[ $i -lt ${#MF_OP[@]} ]]; do
+        op=${MF_OP[$i]}
+        keys=${MF_KEYS[$i]}
+        id=${MF_ARGS[$i]%% *}
+        if ! in_path "${MF_REL[$i]}"; then
+            i=$((i + 1))
+            continue
+        fi
+        case $op in
+            manual)
+                detector=$(kv "$keys" detect)
+                probe=$(kv "$keys" probe)
+                var="P_${probe}_active"
+                if { [[ -z $detector ]] || upg_detect "$detector"; } && { [[ -z $probe ]] || [[ ${!var-0} == 1 ]]; }; then
+                    when=$(kv "$keys" when)
+                    if [[ $(kv "$keys" block) == yes ]]; then
+                        UPG_BLOCKS+=("$id: $(mf_t "$id")")
+                    elif [[ $when == before ]]; then
+                        UPG_BEFORE+=("$id: $(mf_t "$id")")
+                        [[ $(kv "$keys" ack) != yes ]] || upg_ack_needed "$id" "$(mf_t "$id")"
+                    elif [[ $when == after ]]; then
+                        UPG_AFTER+=("$id: $(mf_t "$id")")
+                    else
+                        UPG_EXTERNAL+=("$id: $(mf_t "$id")")
+                        [[ $(kv "$keys" ack) != yes ]] || upg_ack_needed "$id" "$(mf_t "$id")"
+                    fi
+                fi
+                ;;
+            note | image-runtime) UPG_NOTES+=("$(mf_t "$id")") ;;
+        esac
+        i=$((i + 1))
+    done
+}
+
+DOWNTIME_ORDER="restart scheduler-stop recreate db-restart maintenance"
+downtime_max() {
+    local a=$1 b=$2 step ia=0 ib=0 n=0
+    for step in $DOWNTIME_ORDER; do
+        n=$((n + 1))
+        [[ $step == "$a" ]] && ia=$n
+        [[ $step == "$b" ]] && ib=$n
+    done
+    if [[ $ia -ge $ib ]]; then printf '%s' "$a"; else printf '%s' "$b"; fi
+}
+
+# --- the candidate files ------------------------------------------------------------------------
+
+UPG_FILES=()
+# The target's files into the stage, the profile files COMPOSE_FILE names or the folder holds, and
+# a word on every release file changed by hand (its hash is no released one of the manifest).
+upg_stage_files() {
+    local name target asset live_sum allowed i cf item diff
+    for name in compose.yaml backup.sh UPGRADE.md TROUBLESHOOTING.md upgrade.manifest; do
+        cp "$WORK/dl/$name" "$STAGE/$name" || upg_refuse "$(msg g_write_failed "$STAGE/$name")"
+        UPG_FILES+=("$name")
+    done
+    cf=$(env_get "$STAGE/.env" COMPOSE_FILE 2>/dev/null || true)
+    for asset in profile-5k.yaml profile-10k.yaml profile-10k-single.yaml profile-10k-infra.yaml; do
+        target=$(asset_target "$asset")
+        if [[ -f $DIR/$target || ":$cf:" == *":$target:"* ]]; then
+            mkdir -p "$STAGE/$(dirname "$target")"
+            cp "$WORK/dl/$asset" "$STAGE/$target" || upg_refuse "$(msg g_write_failed "$STAGE/$target")"
+            UPG_FILES+=("$target")
+        fi
+    done
+    for item in ${cf//:/ }; do
+        [[ $item == profiles/* && ! -f $STAGE/$item ]] && upg_refuse "$(msg u_profile_unknown "$item")"
+    done
+    # Hand-made changes of the release's own files: kept as a copy, overwritten only on a yes.
+    for name in compose.yaml profiles/5k/compose.yaml profiles/10k/compose.yaml profiles/10k/single.yaml profiles/10k/infra.yaml backup.sh; do
+        [[ -f $DIR/$name && -f $STAGE/$name ]] || continue
+        case $name in
+            profiles/*) asset=$(upg_asset_of "$name") ;;
+            *) asset=$name ;;
+        esac
+        live_sum=$(sha_of "$DIR/$name")
+        allowed=" "
+        i=0
+        while [[ $i -lt ${#MF_OP[@]} ]]; do
+            [[ ${MF_OP[$i]} == sum && ${MF_ARGS[$i]%% *} == "$asset" ]] && allowed="$allowed${MF_ARGS[$i]#* } "
+            i=$((i + 1))
+        done
+        if [[ -f $STATE_DIR/SHA256SUMS-$SRC ]]; then
+            allowed="$allowed$(sum_of "$STATE_DIR/SHA256SUMS-$SRC" "$asset" 2>/dev/null || true) "
+        fi
+        allowed="$allowed$(sha_of "$STAGE/$name") "
+        if [[ $allowed != *" $live_sum "* ]]; then
+            diff="$WORK/$(basename "$name").diff"
+            diff -u "$DIR/$name" "$STAGE/$name" > "$diff" 2>/dev/null || true
+            chmod 600 "$diff"
+            upg_decision_needed "FILE-$(tr 'a-z./' 'A-Z--' <<<"$name")" "$(msg u_file_changed "$name" "$diff")" overwrite,stop stop
+            [[ $(upg_answer "FILE-$(tr 'a-z./' 'A-Z--' <<<"$name")") != stop ]] || upg_refuse "$(msg u_file_stop "$name" "$diff")"
+            UPG_BEFORE+=("$(msg u_file_overwritten "$name" "$diff")")
+        fi
+    done
+    cp "$WORK/dl/install.sh" "$STAGE/install.sh" || upg_refuse "$(msg g_write_failed "$STAGE/install.sh")"
+    upg_sync "$STAGE/install.sh"
+}
+upg_asset_of() {
+    case $1 in
+        profiles/5k/compose.yaml) printf 'profile-5k.yaml' ;;
+        profiles/10k/compose.yaml) printf 'profile-10k.yaml' ;;
+        profiles/10k/single.yaml) printf 'profile-10k-single.yaml' ;;
+        profiles/10k/infra.yaml) printf 'profile-10k-infra.yaml' ;;
+    esac
+}
+
+# --- Compose calls ----------------------------------------------------------------------------------
+
+# The running project's name (its containers' label), else the .env's, else the compose.yaml default.
+upg_project() {
+    local id name=""
+    id=$(dc ps -q web 2>/dev/null || true)
+    id=${id%%$'\n'*}
+    [[ -z $id ]] || name=$(dk inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$id" 2>/dev/null || true)
+    [[ -n $name ]] || name=$(lv COMPOSE_PROJECT_NAME)
+    printf '%s' "${name:-openhdid}"
+}
+
+# docker compose with the candidate: the stage's release files and .env, the operator's own files in
+# place, the running project's name. The env_file variables (compose.yaml, 1.17.0) give the
+# containers the candidate's environment, --env-file the interpolation.
+upg_dc_stage() {
+    local cf item args=() official=${UPG_OFFICIAL_ONLY:-0}
+    cf=$(env_get "$STAGE/.env" COMPOSE_FILE 2>/dev/null || true)
+    if [[ -z $cf ]]; then
+        args=(-f "$STAGE/compose.yaml")
+        [[ $official == 1 || ! -f $DIR/compose.override.yaml ]] || args+=(-f "$DIR/compose.override.yaml")
+    else
+        local IFS=${COMPOSE_PATH_SEPARATOR:-:}
+        for item in $cf; do
+            case $item in
+                compose.yaml | profiles/*) args+=(-f "$STAGE/$item") ;;
+                *) [[ $official == 1 ]] || args+=(-f "$DIR/$item") ;;
+            esac
+        done
+        unset IFS
+    fi
+    OPENHDID_ENV_FILE="$STAGE/.env" OPENHDID_DB_ENV_FILE="$STAGE/db.env" \
+        docker compose --project-directory "$DIR" -p "$PROJECT_NAME_LIVE" --env-file "$STAGE/.env" "${args[@]}" "$@" </dev/null
+}
+
+# --- images, the new image's checks, the probes -------------------------------------------------
+
+upg_pull() {
+    local out digest repo_digests images image missing=""
+    if ! out=$(upg_dc_stage pull --quiet 2>&1); then
+        log_line "$out"
+        # A local release (--from) may come with its images loaded already (docker load, a release
+        # candidate built here): every image of the candidate must be present, else the pull error stands.
+        [[ -n $FROM_DIR ]] || upg_refuse "$(msg u_pull_failed "$(last_lines "$out" 3)")"
+        images=$(upg_dc_stage config --images 2>/dev/null || true)
+        for image in $images; do
+            dk image inspect "$image" >/dev/null 2>&1 || missing="$missing $image"
+        done
+        [[ -n $images && -z $missing ]] || upg_refuse "$(msg u_pull_failed "$(last_lines "$out" 3)")"
+        warn "$(msg u_pull_local)"
+    fi
+    digest=$(env_get "$WORK/dl/release.txt" index_digest 2>/dev/null || true)
+    if [[ -n $digest ]]; then
+        repo_digests=$(dk image inspect --format '{{json .RepoDigests}}' "$APP_IMAGE:$TGT" 2>/dev/null || true)
+        [[ $repo_digests == *"$APP_IMAGE@$digest"* ]] || upg_refuse "$(msg u_digest_mismatch "$APP_IMAGE:$TGT" "$digest")"
+        info "$(msg u_digest_ok "$APP_IMAGE:$TGT" "${digest:0:19}…")"
+    fi
+    done_ "$(msg u_pull_ok)"
+}
+
+# The candidate with the new image, before anything changes: the Compose files, every role's start
+# check, the connections (database, Valkey with SCAN and UNLINK), the Compose checks of the path,
+# the probes, and the migrations the new image would run.
+UPG_PENDING=0
+upg_validate() {
+    local out services svc role invariants="" i probes=" pending_jobs running_sync " probe line merged official
+    out=$(upg_dc_stage config --quiet 2>&1) || upg_refuse "$(msg u_config_failed "$(redact_secrets "$(last_lines "$out" 3)")")"
+    services=$(upg_dc_stage config --services 2>/dev/null || true)
+    for svc in web worker sync-worker scheduler migrate; do
+        grep -qx "$svc" <<<"$services" || continue
+        case $svc in sync-worker) role=worker ;; *) role=$svc ;; esac
+        if ! out=$(upg_dc_stage run --rm --no-deps -T "$svc" check-env "$role" 2>&1); then
+            upg_refuse "$(msg u_check_env_failed "$svc" "$(redact_secrets "$(grep 'ERROR' <<<"$out" || last_lines "$out" 3)")")"
+        fi
+    done
+    info "$(msg u_check_env_ok)"
+    # The bundled stores the candidate adds (valkey-sessions before 1.14.0) do not run before the
+    # upgrade starts them; their connection is the check's after the start.
+    local running new_stores="" store
+    running=$(dc ps --status running --services 2>/dev/null || true)
+    for store in mariadb valkey valkey-sessions; do
+        if grep -qx "$store" <<<"$services" && ! grep -qx "$store" <<<"$running"; then
+            new_stores="${new_stores:+$new_stores,}$store"
+        fi
+    done
+    [[ -z $new_stores ]] || info "$(msg u_connect_new_stores "${new_stores//,/, }")"
+    for svc in web migrate; do
+        grep -qx "$svc" <<<"$services" || continue
+        if ! out=$(upg_dc_stage run --rm --no-deps -T -e "OPENHDID_CONNECT_SKIP=$new_stores" "$svc" check-connect 2>&1); then
+            upg_refuse "$(msg u_connect_failed "$svc" "$(redact_secrets "$(grep 'ERROR' <<<"$out" || last_lines "$out" 3)")")"
+        fi
+    done
+    info "$(msg u_connect_ok)"
+    i=0
+    while [[ $i -lt ${#MF_OP[@]} ]]; do
+        if in_path "${MF_REL[$i]}"; then
+            case ${MF_OP[$i]} in
+                invariant) [[ " $invariants " == *" ${MF_ARGS[$i]} "* ]] || invariants="$invariants ${MF_ARGS[$i]}" ;;
+                manual) probe=$(kv "${MF_KEYS[$i]}" probe); [[ -z $probe || $probes == *" $probe "* ]] || probes="$probes$probe " ;;
+            esac
+        fi
+        i=$((i + 1))
+    done
+    if [[ -n $invariants ]]; then
+        merged=$(upg_dc_stage config --format json 2>/dev/null) || upg_refuse "$(msg u_config_failed json)"
+        official=$(UPG_OFFICIAL_ONLY=1 upg_dc_stage config --format json 2>/dev/null) || official=$merged
+        # shellcheck disable=SC2086 # one check id per word
+        if ! out=$(printf '{"merged":%s,"official":%s}' "$merged" "$official" | docker run --rm -i --network none "$APP_IMAGE:$TGT" upgrade-eval $invariants 2>&1); then
+            upg_refuse "$(msg u_eval_failed "$(grep 'ERROR' <<<"$out" || last_lines "$out" 3)")"
+        fi
+        if [[ $out == *notice:* ]]; then
+            upg_decision_needed OVERRIDE "$(msg u_override_shadow "$(grep 'notice:' <<<"$out" | sed 's/^notice: /      /')")" keep,stop stop
+            [[ $(upg_answer OVERRIDE) != stop ]] || upg_refuse "$(msg u_override_stop)"
+            UPG_BEFORE+=("$(msg u_override_kept)")
+        fi
+    fi
+    # shellcheck disable=SC2086 # one probe id per word
+    out=$(upg_dc_stage run --rm --no-deps -T web artisan hdid:upgrade-probe $probes 2>/dev/null) || upg_refuse "$(msg u_probe_failed)"
+    while read -r line; do
+        [[ $line =~ ^probe\ ([a-z_]+)\ ([01])\ (.*)$ ]] || continue
+        printf -v "P_${BASH_REMATCH[1]}_active" '%s' "${BASH_REMATCH[2]}"
+        printf -v "P_${BASH_REMATCH[1]}_value" '%s' "${BASH_REMATCH[3]}"
+    done <<<"$out"
+    out=$(upg_dc_stage run --rm --no-deps -T migrate artisan migrate:status 2>/dev/null) || upg_refuse "$(msg u_migrate_status_failed)"
+    UPG_PENDING=$(grep -c 'Pending' <<<"$out" || true)
+    done_ "$(msg u_validate_ok "$UPG_PENDING")"
+}
+
+# --- the plan ---------------------------------------------------------------------------------------
+
+UPG_DOWNTIME=restart
+UPG_SIGNOUT=none
+UPG_SIGNOUT_REASONS=()
+UPG_CLEAR_LOCKS=0
+UPG_DRAIN=0
+UPG_FORCE_ALL=0
+UPG_QUIET=0
+UPG_MIGRATIONS=()
+
+# What the path asks for, merged: the strictest downtime, the union of the sign-outs, the services
+# created again, the scheduler locks, the queue drained with the old image.
+upg_merge() {
+    local v keys i service reason
+    for v in $(path_releases); do
+        keys=$(rel_keys "$v")
+        UPG_DOWNTIME=$(downtime_max "$UPG_DOWNTIME" "$(kv "$keys" downtime)")
+        case $(kv "$keys" signout) in
+            all) UPG_SIGNOUT=all; UPG_SIGNOUT_REASONS+=("$v: $(mf_t "$(kv "$keys" signout_reason)")") ;;
+            remember) [[ $UPG_SIGNOUT == all ]] || UPG_SIGNOUT=remember; UPG_SIGNOUT_REASONS+=("$v: $(mf_t "$(kv "$keys" signout_reason)")") ;;
+        esac
+    done
+    UPG_DOWNTIME=$(downtime_max "$UPG_DOWNTIME" "$UPG_EXTRA_DOWNTIME")
+    [[ $UPG_EXTRA_SIGNOUT != all ]] || UPG_SIGNOUT=all
+    i=0
+    while [[ $i -lt ${#MF_OP[@]} ]]; do
+        if in_path "${MF_REL[$i]}"; then
+            case ${MF_OP[$i]} in
+                image.db) upg_recreate_add "${MF_ARGS[$i]}" ;;
+                service.recreate)
+                    service=${MF_ARGS[$i]}
+                    reason=$(kv "${MF_KEYS[$i]}" reason)
+                    if [[ $service == all ]]; then UPG_FORCE_ALL=1; elif [[ $reason == configs || $reason == command || $reason == environment || $reason == secret ]]; then upg_recreate_add "$service"; fi
+                    ;;
+                sched.clear-locks) UPG_CLEAR_LOCKS=1 ;;
+                queue.compat) UPG_DRAIN=1 ;;
+                migration) UPG_MIGRATIONS+=("${MF_ARGS[$i]} ($(kv "${MF_KEYS[$i]}" kind), down: $(kv "${MF_KEYS[$i]}" down))") ;;
+            esac
+        fi
+        i=$((i + 1))
+    done
+    # Quiet: 2 = maintenance mode and every worker stopped before the backup (a migration, a drain,
+    # services or databases created again); 1 = the scheduler stopped (its locks); 0 = a restart.
+    if [[ $UPG_PENDING -gt 0 || $UPG_DRAIN == 1 || $UPG_FIXES == *ENV-07* ]] || [[ $(downtime_max "$UPG_DOWNTIME" recreate) == "$UPG_DOWNTIME" ]]; then
+        UPG_QUIET=2
+    elif [[ $UPG_CLEAR_LOCKS == 1 ]]; then
+        UPG_QUIET=1
+    fi
+}
+
+UPG_PLAN_TEXT=""
+upg_plan_line() { UPG_PLAN_TEXT="$UPG_PLAN_TEXT$*"$'\n'; }
+upg_plan_build() {
+    local line item
+    UPG_PLAN_TEXT=""
+    upg_plan_line "$(msg u_plan_title "$SRC" "$TGT" "$(ck_label)" "$PROJECT_NAME_LIVE")"
+    upg_plan_line "  $(msg u_plan_path "$(path_releases | tr '\n' ' ')")"
+    upg_plan_line "  $(msg u_plan_sums "$(sha_of "$WORK/dl/SHA256SUMS")" "$(env_get "$WORK/dl/release.txt" index_digest 2>/dev/null || printf '?')")"
+    upg_plan_line "  $(msg "u_plan_quiet_$UPG_QUIET")"
+    upg_plan_line "  $(msg u_plan_downtime "$UPG_DOWNTIME")"
+    if [[ $UPG_SIGNOUT == none ]]; then
+        upg_plan_line "  $(msg u_plan_signout_none)"
+    else
+        upg_plan_line "  $(msg "u_plan_signout_$UPG_SIGNOUT")"
+        for item in ${UPG_SIGNOUT_REASONS[@]+"${UPG_SIGNOUT_REASONS[@]}"}; do upg_plan_line "      - $item"; done
+    fi
+    upg_plan_line "  $(msg u_plan_backup "$SRC" "$TGT")"
+    upg_plan_line "  $(msg u_plan_files "${UPG_FILES[*]} .env$([[ -f db.env ]] && printf ' db.env')")"
+    upg_plan_line "  $(msg u_plan_env)"
+    if [[ ${#ENV_PLAN[@]} == 0 ]]; then upg_plan_line "      - $(msg u_plan_none)"; fi
+    for line in ${ENV_PLAN[@]+"${ENV_PLAN[@]}"}; do upg_plan_line "      - $line"; done
+    upg_plan_line "  $(msg u_plan_migrations "$UPG_PENDING")"
+    for line in ${UPG_MIGRATIONS[@]+"${UPG_MIGRATIONS[@]}"}; do upg_plan_line "      - $line"; done
+    [[ -z $UPG_RECREATE ]] || upg_plan_line "  $(msg u_plan_recreate "$UPG_RECREATE")"
+    [[ $UPG_FORCE_ALL == 0 ]] || upg_plan_line "  $(msg u_plan_recreate_all)"
+    [[ $UPG_CLEAR_LOCKS == 0 ]] || upg_plan_line "  $(msg u_plan_locks)"
+    [[ $UPG_DRAIN == 0 ]] || upg_plan_line "  $(msg u_plan_drain)"
+    [[ -z $UPG_FIXES ]] || upg_plan_line "  $(msg u_plan_fixes "${UPG_FIXES# }")"
+    upg_plan_list u_plan_before UPG_BEFORE
+    upg_plan_list u_plan_after UPG_AFTER
+    upg_plan_list u_plan_external UPG_EXTERNAL
+    upg_plan_list u_plan_notes UPG_NOTES
+    upg_plan_list u_plan_warnings UPG_WARNINGS
+    local rollback=u_plan_rollback_files
+    [[ $UPG_PENDING -eq 0 ]] || rollback=u_plan_rollback_restore
+    upg_plan_line "  $(msg u_plan_rollback "$(msg "$rollback")")"
+    upg_plan_line "  $(msg u_plan_db_images)"
+}
+upg_plan_list() {
+    local title=$1 name="$2[@]" item
+    eval "set -- \${$name+\"\${$name}\"}"
+    [[ $# -gt 0 ]] || return 0
+    upg_plan_line "  $(msg "$title")"
+    for item in "$@"; do upg_plan_line "      - $item"; done
+}
+
+# The plan's hash: what decides the run (the manifest, the installation's files, the decisions and
+# acknowledgements, the versions, the role and the project), never a measurement (queue length, size).
+upg_plan_hash() {
+    local file item
+    {
+        printf 'source=%s\ntarget=%s\nrole=%s\nproject=%s\n' "$SRC" "$TGT" "$CK_PROFILE/$CK_ROLE" "$PROJECT_NAME_LIVE"
+        printf 'manifest=%s\n' "$(sha_of "$WORK/dl/upgrade.manifest")"
+        for file in .env db.env compose.yaml compose.override.yaml profiles/*/*.yaml $(upg_own_files); do
+            [[ -f $file ]] && printf 'file %s=%s\n' "$file" "$(sha_of "$file")"
+        done
+        for item in ${UPG_ANSWERS[@]+"${UPG_ANSWERS[@]}"}; do printf 'answer %s\n' "$item"; done | sort
+        printf 'pending=%s\n' "$([[ $UPG_PENDING -gt 0 ]] && echo yes || echo no)"
+    } > "$WORK/plan.input"
+    sha_of "$WORK/plan.input"
+}
+
+# --- running the plan -------------------------------------------------------------------------------
+
+# A command whose interruption would leave a half state (stop, up, pull, the swap): it runs in a
+# process group of its own (job control), so the terminal's Ctrl-C and the SSH hang-up do not reach
+# it; the run's own signals are deferred to the end of the step. Output goes to the log.
+upg_shielded() {
+    local pid status
+    set -m
+    "$@" </dev/null >>"$LOG_FILE" 2>&1 &
+    pid=$!
+    set +m
+    while :; do
+        status=0
+        wait "$pid" || status=$?
+        # A trapped signal ends wait early (status > 128) while the child goes on: wait again.
+        if [[ $status -gt 128 ]] && kill -0 "$pid" 2>/dev/null; then
+            continue
+        fi
+        return "$status"
+    done
+}
+upg_signals() {
+    trap 'UPG_INTERRUPTED=1; say "    $(msg u_signal_deferred)"' INT HUP TERM
+}
+upg_after_step() {
+    [[ $UPG_INTERRUPTED == 0 ]] || upg_stop "$(msg u_interrupted)"
+}
+upg_vars_write() {
+    {
+        printf 'quiet=%s\npending=%s\nrecreate=%s\nforce_all=%s\nclear_locks=%s\ndrain=%s\nfixes=%s\n' \
+            "$UPG_QUIET" "$UPG_PENDING" "$UPG_RECREATE" "$UPG_FORCE_ALL" "$UPG_CLEAR_LOCKS" "$UPG_DRAIN" "${UPG_FIXES# }"
+        printf 'files=%s\nproject=%s\nsignout=%s\n' "${UPG_FILES[*]}" "$PROJECT_NAME_LIVE" "$UPG_SIGNOUT"
+    } > "$WORK/exec.vars"
+    chmod 600 "$WORK/exec.vars"
+    printf '%s' "$UPG_PLAN_TEXT" > "$WORK/plan.txt"
+    chmod 600 "$WORK/plan.txt"
+}
+upg_vars_read() {
+    local file="$WORK/exec.vars"
+    [[ -f $file ]] || die "$(msg u_state_lost "$file")"
+    UPG_QUIET=$(env_get "$file" quiet)
+    UPG_PENDING=$(env_get "$file" pending)
+    UPG_RECREATE=$(env_get "$file" recreate || true)
+    UPG_FORCE_ALL=$(env_get "$file" force_all)
+    UPG_CLEAR_LOCKS=$(env_get "$file" clear_locks)
+    UPG_DRAIN=$(env_get "$file" drain)
+    UPG_FIXES=$(env_get "$file" fixes || true)
+    PROJECT_NAME_LIVE=$(env_get "$file" project)
+    UPG_SIGNOUT=$(env_get "$file" signout)
+    read -r -a UPG_FILES <<<"$(env_get "$file" files)"
+}
+
+# Maintenance mode, the workers stopped (a running directory sync awaited), the queue drained with
+# the old image when a queued class changed: the backup then holds the quiet state.
+upg_do_quiesced() {
+    local waited=0
+    [[ $UPG_QUIET -ge 1 ]] || return 0
+    if [[ $UPG_QUIET == 2 ]]; then
+        upg_shielded dc exec -T web php artisan down --retry=60 || die "$(msg u_down_failed)"
+        upg_set maintenance 1
+        info "$(msg u_maintenance_on)"
+        upg_shielded dc stop scheduler worker || die "$(msg u_stop_failed "scheduler worker")"
+        while upg_probe_active running_sync; do
+            [[ $waited -lt 1260 ]] || upg_unquiesce "$(msg u_sync_timeout)"
+            [[ $waited -gt 0 ]] || info "$(msg u_sync_wait)"
+            sleep 15
+            waited=$((waited + 15))
+        done
+        upg_shielded dc stop sync-worker || die "$(msg u_stop_failed sync-worker)"
+        if [[ $UPG_DRAIN == 1 || $UPG_FIXES == *ENV-07* ]]; then
+            info "$(msg u_drain)"
+            upg_shielded dc run --rm --no-deps -T web artisan queue:work --queue=priority,default,sync --stop-when-empty --force --max-time=900 \
+                || upg_unquiesce "$(msg u_drain_failed)"
+            ! upg_probe_active pending_jobs || upg_unquiesce "$(msg u_drain_left)"
+        fi
+    else
+        upg_shielded dc stop scheduler || die "$(msg u_stop_failed scheduler)"
+    fi
+    info "$(msg "u_quiet_done_$UPG_QUIET")"
+}
+# A probe with the live installation (the stage's call: the new image reads the old schema).
+upg_probe_active() {
+    local out
+    out=$(upg_dc_stage run --rm --no-deps -T web artisan hdid:upgrade-probe "$1" 2>/dev/null || true)
+    [[ $out == *"probe $1 1 "* ]]
+}
+# Back to the running state when the quiet step or the backup fails before any file changed.
+upg_unquiesce() {
+    say "$(msg g_error "$*")"
+    upg_shielded dc up -d --remove-orphans || true
+    upg_shielded dc exec -T web php artisan up || true
+    rm -f "$UPG_CUR"
+    rm -rf "$WORK"
+    say "    $(msg u_unquiesced)"
+    exit 1
+}
+
+# The target's backup.sh backs up the installation as it is (protected name, kept by the rotation)
+# and checks the backup; the files the swap replaces are copied to before/.
+upg_do_backed_up() {
+    local out name file
+    if ! out=$(OPENHDID_UPGRADE_CALLER=$RUN bash "$WORK/dl/backup.sh" --dir "$DIR" --label "frissites-$SRC-$TGT" 2>&1 </dev/null); then
+        log_line "$out"
+        upg_unquiesce "$(msg u_backup_failed "$(last_lines "$out" 2)")"
+    fi
+    log_line "$out"
+    name=$(sed -n 's|.*kész: backup/||p' <<<"$out" | tail -n 1)
+    [[ -n $name ]] || upg_unquiesce "$(msg u_backup_failed "?")"
+    out=$(OPENHDID_UPGRADE_CALLER=$RUN bash "$WORK/dl/backup.sh" --dir "$DIR" verify "$name" 2>&1 </dev/null) || upg_unquiesce "$(msg u_backup_failed "$out")"
+    upg_set backup "$name"
+    mkdir -p "$WORK/before" && chmod 700 "$WORK/before"
+    for file in .env db.env compose.yaml compose.override.yaml install.sh backup.sh UPGRADE.md TROUBLESHOOTING.md upgrade.manifest .install/state profiles/*/*.yaml; do
+        [[ -f $file ]] || continue
+        mkdir -p "$WORK/before/$(dirname "$file")"
+        cp -p "$file" "$WORK/before/$file" || upg_unquiesce "$(msg g_write_failed "$WORK/before/$file")"
+    done
+    upg_sync "$WORK/before"
+    info "$(msg u_backup_done "$name")"
+}
+
+# The stage's files take the place of the installation's, each with one rename (same file
+# system), noted in the journal; .env last but one (with the migration guard when a migration
+# comes), install.sh last.
+upg_do_swapped() {
+    local file
+    if [[ $UPG_PENDING -gt 0 ]]; then
+        printf 'OPENHDID_UPGRADE_RUN=%s\n' "$RUN" >> "$STAGE/.env"
+    fi
+    for file in "${UPG_FILES[@]}" db.env .env install.sh; do
+        [[ -f $STAGE/$file ]] || continue
+        mkdir -p "$(dirname "$file")"
+        case $file in
+            install.sh | backup.sh) chmod 755 "$STAGE/$file" ;;
+            .env | db.env) chmod 600 "$STAGE/$file" ;;
+            *) chmod 644 "$STAGE/$file" ;;
+        esac
+        printf 'swap %s\n' "$file" >> "$WORK/swap.journal"
+        upg_sync "$WORK/swap.journal"
+        mv -f "$STAGE/$file" "$file" || die "$(msg u_swap_failed "$file")"
+        upg_sync "$file"
+    done
+    : > "$WORK/.swapped"
+    info "$(msg u_swapped)"
+}
+
+upg_do_locks_cleared() {
+    [[ $UPG_CLEAR_LOCKS == 1 ]] || return 0
+    upg_shielded dc run --rm --no-deps -T web artisan schedule:clear-cache || die "$(msg u_locks_failed)"
+    info "$(msg u_locks_done)"
+}
+
+# The databases and Valkeys of the path (a new image, a changed configs.content, a new password):
+# created again before the migration, and awaited healthy.
+upg_do_stores_recreated() {
+    local services present="" service
+    [[ -n $UPG_RECREATE ]] || return 0
+    services=$(dc config --services 2>/dev/null || true)
+    for service in $UPG_RECREATE; do
+        grep -qx "$service" <<<"$services" && present="$present $service"
+    done
+    [[ -n $present ]] || return 0
+    # shellcheck disable=SC2086 # one service per word
+    upg_shielded dc up -d --no-deps --force-recreate --wait --wait-timeout 300 $present || die "$(msg u_recreate_failed "$present")"
+    info "$(msg u_recreated "${present# }")"
+}
+
+# The migration in a detached container: an interrupted terminal does not stop it, --resume waits
+# for it. Half-run DDL is never run again: a failed migration leaves only the rollback.
+upg_do_migrated() {
+    local container code
+    if [[ $UPG_PENDING -gt 0 ]]; then
+        container=$(upg_get migrate_container)
+        if [[ -z $container ]]; then
+            upg_set migrate running
+            container=$(dc run -d --no-deps -e "OPENHDID_UPGRADE_ACK=$RUN" migrate 2>>"$LOG_FILE" | tail -n 1) || { upg_set migrate failed; die "$(msg u_migrate_failed "?")"; }
+            upg_set migrate_container "$container"
+        fi
+        info "$(msg u_migrating "$UPG_PENDING")"
+        code=$(dk wait "$container" 2>/dev/null || printf 'gone')
+        dk logs "$container" >>"$LOG_FILE" 2>&1 || true
+        dk rm "$container" >/dev/null 2>&1 || true
+        if [[ $code != 0 ]]; then
+            upg_set migrate failed
+            [[ $code != 64 ]] || die "$(msg u_migrate_64)"
+            die "$(msg u_migrate_failed "$code")"
+        fi
+        upg_set migrate "done"
+        info "$(msg u_migrated)"
+    fi
+    upg_env_unmark
+}
+# The migration guard out of .env, by an atomic rewrite.
+upg_env_unmark() {
+    local tmp=.env.tmp.$$ line
+    env_has .env OPENHDID_UPGRADE_RUN || return 0
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ $line == OPENHDID_UPGRADE_RUN=* ]] || printf '%s\n' "$line"
+    done < .env > "$tmp" || die "$(msg g_write_failed .env)"
+    chmod 600 "$tmp"
+    mv -f "$tmp" .env || die "$(msg g_write_failed .env)"
+    upg_sync .env
+}
+
+upg_do_started() {
+    local extra=()
+    [[ $UPG_FORCE_ALL != 1 ]] || extra=(--force-recreate)
+    upg_shielded dc up -d --remove-orphans --wait --wait-timeout 600 ${extra[@]+"${extra[@]}"} || die "$(msg u_start_failed)"
+    if [[ $(upg_get maintenance) == 1 ]]; then
+        upg_shielded dc exec -T web php artisan up || die "$(msg u_up_failed)"
+        upg_set maintenance 0
+        info "$(msg u_maintenance_off)"
+    fi
+    info "$(msg u_started)"
+}
+
+# The full check after the start: an error offers the rollback (it never steps back on its own).
+upg_do_checked() {
+    local errors running
+    QUIET_SAVED=$QUIET
+    QUIET=1
+    check_run
+    QUIET=$QUIET_SAVED
+    errors=$(findings_count error)
+    running=${CKS_web:-}
+    running=${running##*|}
+    running=${running##*:}
+    if [[ $errors -gt 0 || ( -n $running && $running != "$TGT" ) ]]; then
+        check_print
+        upg_set step started
+        say ""
+        say "$(msg u_check_failed "$errors")"
+        local rollback=u_plan_rollback_files
+        [[ $(upg_get migrate) != "done" ]] || rollback=u_plan_rollback_restore
+        say "    $(msg u_rollback_offer "$(msg "$rollback")")"
+        exit 2
+    fi
+    info "$(msg u_checked "$(findings_count warning)")"
+}
+
+# The state, the release's env.example and sums kept, the to-do list written, the leftovers of
+# this and the previous runs removed; the backup, before/ and the old images stay for --rollback.
+upg_do_finished() {
+    local todo="$WORK/teendok.txt" item old
+    cp "$WORK/dl/SHA256SUMS" "$STATE_DIR/SHA256SUMS-$TGT" 2>/dev/null || true
+    cp "$WORK/dl/env.example" "$STATE_DIR/env.example-$TGT" 2>/dev/null || true
+    {
+        printf 'installer_version=%s\n' "$TGT"
+        printf 'profile=%s\nrole=%s\nproject=%s\n' "$CK_PROFILE" "${CK_ROLE:-single}" "$PROJECT_NAME_LIVE"
+        printf 'openhdid_version=%s\n' "$TGT"
+        printf 'upgraded_at=%s\nupgraded_from=%s\nfiles_verified=1\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SRC"
+    } > "$STATE_DIR/state.tmp" && chmod 600 "$STATE_DIR/state.tmp" && mv -f "$STATE_DIR/state.tmp" "$STATE_DIR/state"
+    {
+        printf '%s\n' "$(msg u_todo_header "$SRC" "$TGT" "$(date '+%Y-%m-%d %H:%M')")"
+        for item in ${UPG_AFTER[@]+"${UPG_AFTER[@]}"} ${UPG_EXTERNAL[@]+"${UPG_EXTERNAL[@]}"}; do printf -- '- %s\n' "$item"; done
+    } > "$todo"
+    chmod 600 "$todo"
+    rm -rf "$WORK/dl" "$WORK/stage"
+    for old in "$UPG_DIR"/*; do
+        [[ -d $old && $old != "$WORK" ]] || continue
+        rm -rf "$old"
+    done
+    for old in "$DIR"/backup/*_frissites-*; do
+        [[ -d $old && $(basename "$old") != "$(upg_get backup)" ]] && rm -rf "$old"
+    done
+    printf 'run=%s\nsource=%s\ntarget=%s\nbackup=%s\nmigrate=%s\nfinished=%s\n' "$RUN" "$SRC" "$TGT" "$(upg_get backup)" "$(upg_get migrate)" \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$UPG_DIR/last"
+    chmod 600 "$UPG_DIR/last"
+    rm -f "$UPG_CUR"
+}
+
+upg_execute() {
+    local step
+    UPG_RUNNING=1
+    upg_signals
+    STEP_TOTAL=$((STEP_TOTAL + 9))
+    local n=$UPG_STEP_BASE
+    for step in quiesced backed_up swapped locks_cleared stores_recreated migrated started checked finished; do
+        n=$((n + 1))
+        if upg_step_done "$step"; then
+            continue
+        fi
+        step "$n" "$(msg "u_step_$step")"
+        "upg_do_$step"
+        [[ $step == finished ]] || upg_set step "$step"
+        upg_after_step
+    done
+    say ""
+    say "$(msg u_done "$SRC" "$TGT" "$(env_get "$UPG_DIR/last" backup || true)" "$WORK/before")"
+    if [[ -s $WORK/teendok.txt ]]; then
+        say ""
+        cat "$WORK/teendok.txt"
+    fi
+    # A decision's guided fix (STORE-SWITCH now: ./install.sh fix --only ENV-07) runs with the new
+    # installer once this run's lock is gone.
+    if [[ -n ${UPG_FIXES// /} ]]; then
+        rm -rf "$STATE_DIR/.lock"
+        say ""
+        say "$(msg u_fix_after "${UPG_FIXES# }")"
+        exec bash "$DIR/install.sh" fix --only "$(tr ' ' ',' <<<"${UPG_FIXES# }")" --yes --lang "$UI_LANG"
+    fi
+    exit 0
+}
+
+# --- status, resume, rollback ----------------------------------------------------------------------
+
+upg_load_current() {
+    RUN=$(upg_get run)
+    SRC=$(upg_get source)
+    TGT=$(upg_get target)
+    WORK="$UPG_DIR/$RUN"
+    STAGE="$WORK/stage"
+}
+upg_status() {
+    if [[ ! -f $UPG_CUR ]]; then
+        if [[ -f $UPG_DIR/last ]]; then
+            say "$(msg u_status_last "$(upg_get source "$UPG_DIR/last")" "$(upg_get target "$UPG_DIR/last")" "$(upg_get finished "$UPG_DIR/last")" "$(upg_get backup "$UPG_DIR/last")")"
+        else
+            say "$(msg u_status_none)"
+        fi
+        return 0
+    fi
+    upg_load_current
+    say "$(msg u_status_run "$RUN" "$SRC" "$TGT" "$(upg_get started)")"
+    say "    $(msg u_status_step "$(upg_get step)" "$(msg "u_step_$(upg_get step)" 2>/dev/null)")"
+    say "    $(msg u_status_backup "$(upg_get backup)")"
+    say "    $(msg u_status_maintenance "$(upg_get maintenance)")"
+    say "    $(msg u_status_migrate "$(upg_get migrate)")"
+    if [[ $(upg_get migrate) == failed ]]; then
+        say "    $(msg u_status_only_rollback)"
+    else
+        say "    $(msg u_status_resume)"
+    fi
+    say "    $(msg u_status_rollback)"
+    return 2
+}
+
+# Goes on from the step after the last one done. An empty .env (a power cut in the swap) comes
+# back from before/ first; a migration container that still runs is awaited.
+upg_resume() {
+    [[ -f $UPG_CUR ]] || upg_refuse "$(msg u_nothing_to_resume)"
+    upg_load_current
+    [[ $(upg_get migrate) != failed ]] || upg_refuse "$(msg u_resume_after_failed_migration)"
+    upg_vars_read
+    if [[ ! -s .env ]] || ! env_has .env APP_KEY; then
+        [[ -f $WORK/before/.env ]] || die "$(msg u_env_lost)"
+        cp -p "$WORK/before/.env" .env
+        warn "$(msg u_env_restored)"
+    fi
+    if upg_step_done swapped || [[ -f $WORK/.swapped ]]; then
+        [[ -f $WORK/.swapped ]] && ! upg_step_done swapped && upg_set step swapped
+    elif [[ -f $WORK/swap.journal ]]; then
+        # The swap was cut: the rest of the stage goes in now.
+        upg_do_swapped
+        upg_set step swapped
+    fi
+    say "$(msg u_resuming "$RUN" "$(upg_get step)")"
+    UPG_STEP_BASE=0
+    STEP_TOTAL=0
+    upg_execute
+}
+
+# Back to the state before the upgrade: the files of before/ (the database and Valkey images stay
+# the newer ones), and after a migration the database and the storage volume of the upgrade's
+# backup with everybody signed out (the new image's schema-tolerant sign-out on the old schema).
+upg_rollback() {
+    local state_file=$UPG_CUR migrated backup created age_h answer script
+    if [[ ! -f $UPG_CUR ]]; then
+        [[ -f $UPG_DIR/last ]] || upg_refuse "$(msg u_nothing_to_rollback)"
+        state_file="$UPG_DIR/last"
+    fi
+    RUN=$(upg_get run "$state_file")
+    SRC=$(upg_get source "$state_file")
+    TGT=$(upg_get target "$state_file")
+    WORK="$UPG_DIR/$RUN"
+    backup=$(upg_get backup "$state_file")
+    migrated=$(upg_get migrate "$state_file")
+    [[ -d $WORK/before || -z $backup ]] || upg_refuse "$(msg u_before_missing "$WORK/before")"
+    script="$DIR/backup.sh"
+    [[ -f $WORK/dl/backup.sh ]] && ! [[ -f $WORK/.swapped ]] && script="$WORK/dl/backup.sh"
+    say "$(msg u_rollback_title "$TGT" "$SRC")"
+    if [[ -z $backup ]]; then
+        # Stopped before the backup: nothing changed but the quiet state.
+        info "$(msg u_rollback_nothing)"
+    else
+        created=$(stat -c '%Y' "$DIR/backup/$backup" 2>/dev/null || stat -f '%m' "$DIR/backup/$backup" 2>/dev/null || date +%s)
+        age_h=$((($(date +%s) - created) / 3600))
+        info "$(msg u_rollback_backup "$backup" "$age_h")"
+        if [[ $migrated == "done" || $migrated == failed || $migrated == running ]]; then
+            info "$(msg u_rollback_data_loss)"
+            info "$(msg u_rollback_signout)"
+        fi
+        info "$(msg u_plan_db_images)"
+        OPENHDID_UPGRADE_CALLER=$RUN bash "$script" --dir "$DIR" verify "$backup" >/dev/null 2>&1 || upg_refuse "$(msg u_rollback_backup_bad "$backup")"
+        dk image inspect "$APP_IMAGE:$SRC" >/dev/null 2>&1 || upg_shielded dk pull "$APP_IMAGE:$SRC" || upg_refuse "$(msg u_rollback_image "$APP_IMAGE:$SRC")"
+        if [[ $age_h -ge 24 && $YES != 1 ]]; then
+            printf '    %s ' "$(msg u_rollback_old_q "$age_h")"
+            read_answer answer || aborted
+            [[ $answer == "$(msg u_rollback_word)" ]] || aborted
+        else
+            confirm
+        fi
+    fi
+    upg_signals
+    if [[ -n $backup ]]; then
+        if [[ $migrated == "done" || $migrated == failed || $migrated == running ]]; then
+            local container
+            container=$(upg_get migrate_container "$state_file")
+            [[ -z $container ]] || dk rm -f "$container" >/dev/null 2>&1 || true
+            OPENHDID_UPGRADE_CALLER=$RUN upg_shielded bash "$script" --dir "$DIR" restore "$backup" --data-only --yes || die "$(msg u_rollback_restore_failed "$backup")"
+            info "$(msg u_rollback_data_done)"
+        fi
+        upg_restore_before
+        upg_shielded dc up -d --remove-orphans --wait --wait-timeout 600 || die "$(msg u_start_failed)"
+        upg_shielded dc exec -T web php artisan up || true
+    else
+        upg_shielded dc up -d --remove-orphans || true
+        upg_shielded dc exec -T web php artisan up || true
+    fi
+    rm -f "$UPG_CUR"
+    printf 'run=%s\nsource=%s\ntarget=%s\nrolled_back=%s\n' "$RUN" "$SRC" "$TGT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$UPG_DIR/last"
+    say ""
+    say "$(msg u_rolled_back "$SRC")"
+    exit 0
+}
+# The files of before/ back in place, except the database and Valkey image lines, which keep the
+# upgrade's (newer) references.
+upg_restore_before() {
+    local file current_ref old_ref service
+    for file in compose.yaml profiles/10k/infra.yaml; do
+        [[ -f $WORK/before/$file && -f $file ]] || continue
+        for service in 'mariadb:' 'valkey/valkey:'; do
+            current_ref=$(grep -m 1 -oE "${service}[^@\" ]+@sha256:[0-9a-f]{64}" "$file" || true)
+            old_ref=$(grep -m 1 -oE "${service}[^@\" ]+@sha256:[0-9a-f]{64}" "$WORK/before/$file" || true)
+            if [[ -n $current_ref && -n $old_ref && $current_ref != "$old_ref" ]]; then
+                OLD=$old_ref NEW=$current_ref perl -0pi -e 's/\Q$ENV{OLD}\E/$ENV{NEW}/g' "$WORK/before/$file"
+                info "$(msg u_rollback_db_image_kept "$current_ref")"
+            fi
+        done
+    done
+    (cd "$WORK/before" && find . -type f) | while read -r file; do
+        file=${file#./}
+        mkdir -p "$(dirname "$file")"
+        cp -p "$WORK/before/$file" "$file.tmp.$$" && mv -f "$file.tmp.$$" "$file"
+    done
+    upg_sync .env
+    info "$(msg u_rollback_files_done)"
+}
+
+# --- the generated documents (UPGRADE.md, CHANGELOG "Before upgrading") ----------------------------
+
+# The upgrade items of the releases in (since, until], newest first, as Markdown; --changelog
+# leaves the release headings out (the CHANGELOG block of one release takes the list as it is).
+UPG_CHANGELOG=0
+upg_doc_status() {
+    case $(kv "$1" status) in
+        unreleased) printf ' – %s' "$(msg u_doc_unreleased)" ;;
+        defective) printf ' – %s' "$(msg u_doc_defective "$(kv "$1" fixed_by)")" ;;
+    esac
+    return 0
+}
+upg_doc_text() {
+    local since=$1 until=$2 v keys i op line count adds removes
+    SRC=$since
+    TGT=$until
+    for v in $(path_releases | sort -t. -k1,1nr -k2,2nr -k3,3nr); do
+        keys=$(rel_keys "$v")
+        [[ $UPG_CHANGELOG == 1 ]] || printf '#### %s (%s)%s\n\n' "$v" "$(kv "$keys" date)" "$(upg_doc_status "$keys")"
+        printf -- '- %s\n' "$(msg u_doc_release "$(msg "u_downtime_$(kv "$keys" downtime | tr '-' '_')")" "$(msg "u_rolling_$(kv "$keys" rolling)")")"
+        [[ $(kv "$keys" signout) == none ]] || printf -- '- %s\n' "$(msg u_doc_signout "$(mf_t "$(kv "$keys" signout_reason)")")"
+        adds=""
+        removes=""
+        count=0
+        i=0
+        while [[ $i -lt ${#MF_OP[@]} ]]; do
+            if [[ ${MF_REL[$i]} == "$v" ]]; then
+                op=${MF_OP[$i]}
+                case $op in
+                    env.add) [[ $(kv "${MF_KEYS[$i]}" active) == no ]] || adds="$adds, \`${MF_ARGS[$i]}\`" ;;
+                    env.remove) removes="$removes, \`${MF_ARGS[$i]}\`" ;;
+                    env.default) printf -- '- %s\n' "$(msg u_doc_default "\`${MF_ARGS[$i]}\`" "${MF_TEXT[$i]}")" ;;
+                    migration) count=$((count + 1)) ;;
+                    image.db) printf -- '- %s\n' "$(msg u_doc_image_db "${MF_ARGS[$i]}")" ;;
+                    service.add) printf -- '- %s\n' "$(msg u_doc_service_add "${MF_ARGS[$i]}")" ;;
+                    service.recreate) [[ ${MF_ARGS[$i]} != all ]] || printf -- '- %s\n' "$(msg u_doc_recreate_all)" ;;
+                    sched.clear-locks) printf -- '- %s\n' "$(msg u_doc_locks)" ;;
+                    queue.compat) printf -- '- %s\n' "$(msg u_doc_queue)" ;;
+                    manual) printf -- '- %s: %s\n' "$(msg "u_doc_manual_$(kv "${MF_KEYS[$i]}" when)")" "$(mf_t "${MF_ARGS[$i]}")" ;;
+                    note | image-runtime | behavior) printf -- '- %s\n' "$(mf_t "${MF_ARGS[$i]%% *}")" ;;
+                    decide) printf -- '- %s %s\n' "$(mf_t "${MF_ARGS[$i]}")" "$(msg u_doc_decide)" ;;
+                esac
+            fi
+            i=$((i + 1))
+        done
+        [[ -z $adds ]] || printf -- '- %s\n' "$(msg u_doc_env_add "${adds#, }")"
+        [[ -z $removes ]] || printf -- '- %s\n' "$(msg u_doc_env_remove "${removes#, }")"
+        printf -- '- %s\n' "$(msg u_doc_migrations "$count")"
+        [[ $UPG_CHANGELOG == 1 ]] || printf '\n'
+    done
+}
+upg_doc() {
+    local manifest="$DIR/upgrade.manifest"
+    [[ -f $manifest ]] || manifest="$(dirname "$SELF")/upgrade.manifest"
+    [[ -z $FROM_DIR ]] || manifest=$(from_source upgrade.manifest) || upg_refuse "$(msg u_download_failed upgrade.manifest local)"
+    mf_load "$manifest" || upg_refuse "$(msg u_manifest_format "$manifest")"
+    local since=${UPG_SINCE:-${REL_VER[0]}} until=${UPG_UNTIL:-${REL_VER[${#REL_VER[@]}-1]}}
+    upg_doc_text "$since" "$until"
+}
+
+# --- the command ------------------------------------------------------------------------------------
+
+UPG_ARGS=()
+UPG_STEP_BASE=7
+UPG_STATUS_KEYS=""
+UPG_ADV=()
+
+# The target's manifest leads the run; the newest release's (a later one than the target) decides
+# the target's status and its late advisories: a release found faulty later is named only there.
+upg_load_manifests() {
+    local probe="$WORK/latest-release.txt" i
+    LATEST=$TGT
+    if [[ -n $VERSION_OPT && -z $FROM_DIR ]] && upg_fetch latest release.txt "$probe" 2>/dev/null; then
+        LATEST=$(env_get "$probe" version 2>/dev/null || printf '%s' "$TGT")
+        v_semver "$LATEST" || LATEST=$TGT
+    fi
+    if ver_gt "$LATEST" "$TGT"; then
+        upg_download "$LATEST" "$WORK/latest" upgrade.manifest
+        mf_load "$WORK/latest/upgrade.manifest" || upg_refuse "$(msg u_manifest_format upgrade.manifest)"
+        UPG_STATUS_KEYS=$(rel_keys "$TGT" || true)
+        i=0
+        while [[ $i -lt ${#ADV_VER[@]} ]]; do
+            UPG_ADV+=("${ADV_VER[$i]}|${ADV_SEV[$i]}|$(mf_t "${ADV_ID[$i]}")")
+            i=$((i + 1))
+        done
+    fi
+    mf_load "$WORK/dl/upgrade.manifest" || upg_refuse "$(msg u_manifest_format upgrade.manifest)"
+    if [[ -z $UPG_STATUS_KEYS ]]; then
+        UPG_STATUS_KEYS=$(rel_keys "$TGT" || true)
+        i=0
+        while [[ $i -lt ${#ADV_VER[@]} ]]; do
+            UPG_ADV+=("${ADV_VER[$i]}|${ADV_SEV[$i]}|$(mf_t "${ADV_ID[$i]}")")
+            i=$((i + 1))
+        done
+    fi
+}
+cmd_upgrade() {
+    if [[ $(id -u 2>/dev/null || echo 1000) == 0 ]]; then
+        upg_refuse "$(msg i_root)"
+    fi
+    if [[ $UPG_MODE == doc ]]; then
+        upg_doc
+        exit 0
+    fi
+    [[ -z $FROM_DIR || -d $FROM_DIR ]] || upg_refuse "$(msg i_from_missing "$FROM_DIR")"
+    [[ -z $FROM_DIR ]] || FROM_DIR=$(cd -- "$FROM_DIR" && pwd -P)
+    [[ -f .env ]] || upg_refuse "$(msg u_no_installation "$DIR")"
+    upg_paths
+    if [[ $UPG_MODE == status ]]; then
+        local code=0
+        upg_status || code=$?
+        exit "$code"
+    fi
+    prepare_state_dir
+    mkdir -p "$UPG_DIR" && chmod 700 "$UPG_DIR"
+    lock_state
+    [[ -z $ANSWERS_FILE ]] || load_answers "$ANSWERS_FILE"
+    ck_detect
+    case $UPG_MODE in
+        resume) upg_resume ;;
+        rollback) upg_rollback ;;
+    esac
+    [[ ! -f $UPG_CUR ]] || upg_refuse "$(msg u_in_progress "$(upg_get run)" "$(upg_get step)")"
+    upg_env_lint .env
+    upg_env_lint db.env
+    RUN=${UPG_HANDOFF:-}
+    STEP_TOTAL=7
+    say "$(msg u_banner "$OPENHDID_RELEASE" "$DIR")"
+
+    step 1 "$(msg u_step_download)"
+    upg_select_target
+    [[ -n $RUN ]] || RUN="$TGT-$STAMP"
+    WORK="$UPG_DIR/$RUN"
+    STAGE="$WORK/stage"
+    if [[ -z $UPG_HANDOFF ]]; then
+        rm -rf "$WORK"
+        mkdir -p "$WORK" "$STAGE" && chmod 700 "$WORK" "$STAGE"
+        upg_download "$TGT" "$WORK/dl" "release.txt upgrade.manifest install.sh compose.yaml env.example db.env.example backup.sh UPGRADE.md TROUBLESHOOTING.md profile-5k.yaml profile-10k.yaml profile-10k-single.yaml profile-10k-infra.yaml"
+        done_ "$(msg u_download_ok "$TGT")"
+        upg_handoff
+    else
+        [[ -d $WORK/dl ]] || upg_refuse "$(msg u_handoff_loop)"
+        [[ $(sha_of "$SELF") == "$(sum_of "$WORK/dl/SHA256SUMS" install.sh)" ]] || upg_refuse "$(msg u_handoff_loop)"
+        info "$(msg u_handoff_taken "$TGT")"
+    fi
+    upg_load_manifests
+
+    step 2 "$(msg u_step_versions)"
+    QUIET_SAVED=$QUIET
+    QUIET=1
+    check_run
+    QUIET=$QUIET_SAVED
+    upg_versions
+    case $CK_KIND in
+        trial | 5k | 10k-single) ;;
+        *) upg_guide_only ;;
+    esac
+
+    step 3 "$(msg u_step_prechecks)"
+    upg_prechecks
+    PROJECT_NAME_LIVE=$(upg_project)
+
+    step 4 "$(msg u_step_stage)"
+    upg_decisions
+    upg_env_stage .env "$WORK/dl/env.example" "$STAGE/.env" env
+    if [[ -f db.env ]]; then
+        upg_env_stage db.env "$WORK/dl/db.env.example" "$STAGE/db.env" db.env
+    fi
+    upg_stage_files
+    upg_sync "$STAGE"
+    done_ "$(msg u_stage_ok "${#ENV_PLAN[@]}")"
+
+    step 5 "$(msg u_step_pull)"
+    upg_pull
+
+    step 6 "$(msg u_step_validate)"
+    upg_validate
+    upg_manuals
+    upg_merge
+
+    step 7 "$(msg u_step_plan)"
+    upg_plan_build
+    say ""
+    printf '%s' "$UPG_PLAN_TEXT"
+    log_line "$UPG_PLAN_TEXT"
+    if [[ ${#UPG_BLOCKS[@]} -gt 0 ]]; then
+        say ""
+        say "$(msg u_blocked)"
+        local item
+        for item in "${UPG_BLOCKS[@]}"; do say "    - $item"; done
+        rm -rf "$WORK"
+        exit 5
+    fi
+    if [[ ${#UPG_MISSING[@]} -gt 0 ]]; then
+        say ""
+        say "$(msg u_missing_answers "$ANSWERS_FILE")"
+        local item
+        for item in "${UPG_MISSING[@]}"; do say "    $item"; done
+        UPG_EXIT=1
+        upg_refuse "$(msg u_missing_short)"
+    fi
+    local hash
+    hash=$(upg_plan_hash)
+    say ""
+    say "$(msg u_plan_hash "$hash")"
+    if [[ $UPG_PLAN_ONLY == 1 ]]; then
+        rm -rf "$WORK"
+        exit 0
+    fi
+    if [[ $YES == 1 ]]; then
+        [[ -n $UPG_PLAN_HASH ]] || upg_refuse "$(msg u_yes_needs_hash)"
+        if [[ $UPG_PLAN_HASH != "$hash" ]]; then
+            rm -rf "$WORK"
+            say "$(msg g_error "$(msg u_hash_differs "$UPG_PLAN_HASH" "$hash")")" >&2
+            exit 3
+        fi
+        say "    $(msg u_hash_approved)"
+    else
+        [[ -t 0 ]] || upg_refuse "$(msg u_no_terminal)"
+        confirm
+    fi
+    # From here on the installation changes: the state file says where the run is.
+    upg_vars_write
+    upg_set run "$RUN"
+    upg_set source "$SRC"
+    upg_set target "$TGT"
+    upg_set plan_hash "$hash"
+    upg_set started "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    upg_set migrate none
+    upg_set step approved
+    upg_execute
 }
 
 # ===== messages ===================================================================================
@@ -6177,13 +8100,530 @@ M_r_differs_en='DIFFERS'
 M_r_done_hu='A csomag a gépen maradt: %s (600). Nem töltöttem fel sehová; küldés előtt nézze át.'
 M_r_done_en='The package stayed on this host: %s (600). Nothing was uploaded; review it before sending it.'
 
+# --- messages: upgrade ---
+
+M_c_upg01_t_hu='Félbemaradt vezetett frissítés'
+M_c_upg01_t_en='An interrupted guided upgrade'
+M_c_upg01_d_hu='a(z) %s frissítés a(z) „%s” lépés után megállt'
+M_c_upg01_d_en='upgrade %s stopped after the step "%s"'
+M_c_upg01_a_hu='./install.sh upgrade --status megmondja, hol tart; a --resume folytatja, a --rollback visszalép. Addig a fix nem fut.'
+M_c_upg01_a_en='./install.sh upgrade --status says where it is; --resume goes on, --rollback steps back. Until then fix does not run.'
+M_f_upgrade_in_progress_hu='egy vezetett frissítés félbemaradt (./install.sh upgrade --status); előbb fejezze be (--resume) vagy lépjen vissza (--rollback), addig a fix nem fut.'
+M_f_upgrade_in_progress_en='a guided upgrade was interrupted (./install.sh upgrade --status); finish it (--resume) or step back (--rollback) first, until then fix does not run.'
+
+M_u_banner_hu='OpenHDID vezetett frissítés (telepítő %s), mappa: %s'
+M_u_banner_en='OpenHDID guided upgrade (installer %s), folder: %s'
+M_u_step_download_hu='A célkiadás letöltése és hitelessége'
+M_u_step_download_en='Downloading the target release and checking it'
+M_u_step_versions_hu='Forrás- és célverzió'
+M_u_step_versions_en='Source and target version'
+M_u_step_prechecks_hu='A telepítés mostani állapota'
+M_u_step_prechecks_en='The installation as it is'
+M_u_step_stage_hu='Jelölt fájlok és .env (a futó rendszer nem változik)'
+M_u_step_stage_en='Candidate files and .env (the running system does not change)'
+M_u_step_pull_hu='Image-ek letöltése'
+M_u_step_pull_en='Pulling the images'
+M_u_step_validate_hu='Ellenőrzés az új image-dzsel'
+M_u_step_validate_en='Checking with the new image'
+M_u_step_plan_hu='A frissítés terve'
+M_u_step_plan_en='The upgrade plan'
+M_u_step_approved_hu='jóváhagyva'
+M_u_step_approved_en='approved'
+M_u_step_quiesced_hu='Csendesítés (karbantartási mód, a feldolgozók leállítása)'
+M_u_step_quiesced_en='Quiescing (maintenance mode, the workers stopped)'
+M_u_step_backed_up_hu='Mentés és ellenőrzése'
+M_u_step_backed_up_en='Backup and its check'
+M_u_step_swapped_hu='Fájlcsere'
+M_u_step_swapped_en='Swapping the files'
+M_u_step_locks_cleared_hu='Az ütemező régi zárjai'
+M_u_step_locks_cleared_en='The scheduler'"'"'s old locks'
+M_u_step_stores_recreated_hu='Adatbázis és Valkey'
+M_u_step_stores_recreated_en='Database and Valkey'
+M_u_step_migrated_hu='Migráció'
+M_u_step_migrated_en='Migration'
+M_u_step_started_hu='Indítás'
+M_u_step_started_en='Starting'
+M_u_step_checked_hu='Ellenőrzés'
+M_u_step_checked_en='Check'
+M_u_step_finished_hu='Lezárás'
+M_u_step_finished_en='Finishing'
+
+M_u_download_failed_hu='a(z) %s nem tölthető le (kiadás: %s). Ellenőrizze a kimenő HTTPS-t a github.com és az objects.githubusercontent.com felé (proxy: https_proxy a héjban).'
+M_u_download_failed_en='%s cannot be downloaded (release: %s). Check outbound HTTPS to github.com and objects.githubusercontent.com (proxy: https_proxy in the shell).'
+M_u_download_ok_hu='a(z) %s kiadás fájljai letöltve, mind egyezik az aláírt SHA256SUMS-szal'
+M_u_download_ok_en='the files of release %s downloaded, every one matches the signed SHA256SUMS'
+M_u_from_needs_trust_hu='a --from mellé a --trust-from <SHA256SUMS lenyomata> kell: a helyi fájlok aláírását itt semmi nem ellenőrzi, a lenyomatot egy megbízható gépen vesse össze (shasum -a 256 SHA256SUMS).'
+M_u_from_needs_trust_en='--from needs --trust-from <hash of SHA256SUMS>: nothing checks the signature of local files here; compare the hash on a trusted host (shasum -a 256 SHA256SUMS).'
+M_u_from_trust_mismatch_hu='a helyi SHA256SUMS lenyomata %s, nem a --trust-from értéke; a fájlokat nem használom.'
+M_u_from_trust_mismatch_en='the local SHA256SUMS hashes to %s, not the --trust-from value; the files are not used.'
+M_u_trusted_sums_hu='helyi kiadás, a SHA256SUMS lenyomata a megadott: %s'
+M_u_trusted_sums_en='local release, the SHA256SUMS hash is the given one: %s'
+M_u_signature_failed_hu='a(z) %s kiadás SHA256SUMS-ának aláírása nem ellenőrizhető vagy nem érvényes (%s). Kell: a cosign image letöltése (Docker-démon proxyja) és kimenő HTTPS a tuf-repo-cdn.sigstore.dev, a rekor.sigstore.dev és a fulcio.sigstore.dev felé. Semmi nem változott.'
+M_u_signature_failed_en='the signature of release %s'"'"'s SHA256SUMS cannot be checked or is not valid (%s). Needed: pulling the cosign image (the Docker daemon'"'"'s proxy) and outbound HTTPS to tuf-repo-cdn.sigstore.dev, rekor.sigstore.dev and fulcio.sigstore.dev. Nothing changed.'
+M_u_signature_ok_hu='a SHA256SUMS aláírása érvényes: a(z) v%s címke kiadási folyamata írta alá (kulcs nélküli Sigstore-aláírás)'
+M_u_signature_ok_en='the SHA256SUMS signature is valid: signed by the release workflow of tag v%s (keyless Sigstore signature)'
+M_u_bad_version_hu='a --version értéke nem kiadási szám: %s'
+M_u_bad_version_en='--version is not a release number: %s'
+M_u_no_target_hu='nem állapítható meg a legfrissebb kiadás; adja meg: --version X.Y.Z'
+M_u_no_target_en='the latest release cannot be found; give it: --version X.Y.Z'
+M_u_manifest_format_hu='a frissítési leírás (%s) nem olvasható vagy ismeretlen a formátuma; ehhez újabb telepítő kell.'
+M_u_manifest_format_en='the upgrade manifest (%s) cannot be read or has an unknown format; this needs a newer installer.'
+
+M_u_source_not_release_hu='a .env OPENHDID_VERSION sora nem kiadott verzió (%s). Egy a kiadási folyamaton kívül épített image 0.0.0-dev; a vezetett frissítés csak kiadott verzióról indul. Írja be a futó kiadás számát, vagy frissítsen kézzel (UPGRADE.md).'
+M_u_source_not_release_en='OPENHDID_VERSION in .env is no released version (%s). An image built outside the release process is 0.0.0-dev; the guided upgrade starts from a released version only. Write the running release'"'"'s number, or upgrade by hand (UPGRADE.md).'
+M_u_source_mismatch_hu='a .env %s verziót mond, a futó web konténer %s image-et futtat: egy félbehagyott kézi frissítés? Hozza egyezésbe (UPGRADE.md, „Ha elakad”), utána indítsa újra.'
+M_u_source_mismatch_en='.env says %s, the running web container runs image %s: a manual upgrade left half done? Bring them together (UPGRADE.md, "If it gets stuck"), then run again.'
+M_u_source_unknown_hu='a(z) %s verzió nincs a frissítési leírásban (nem kiadott verzió?).'
+M_u_source_unknown_en='version %s is not in the upgrade manifest (not a released version?).'
+M_u_already_hu='A telepítés már a(z) %s verzión van, nincs teendő.'
+M_u_already_en='The installation is already on %s, nothing to do.'
+M_u_target_older_hu='a cél (%s) nem újabb a telepítettnél (%s); visszalépni csak a --rollback lép, egy frissítés után.'
+M_u_target_older_en='the target (%s) is not newer than the installed one (%s); only --rollback steps back, after an upgrade.'
+M_u_target_not_published_hu='a(z) %s nem választható célnak (állapota: %s); ajánlott cél: %s.'
+M_u_target_not_published_en='%s cannot be the target (its status: %s); recommended target: %s.'
+M_u_target_blocked_hu='a(z) %s kiadásra utólagos, tiltó figyelmeztetés szól: %s'
+M_u_target_blocked_en='a later, blocking advisory covers release %s: %s'
+M_u_versions_hu='%s → %s; a köztes kiadások szakaszai: %s'
+M_u_versions_en='%s → %s; the sections of the releases in between: %s'
+M_u_handoff_hu='a(z) %s telepítője vezeti tovább a frissítést (ellenőrzött lenyomattal)'
+M_u_handoff_en='the %s installer leads the upgrade from here (its hash checked)'
+M_u_handoff_taken_hu='a(z) %s telepítője átvette a frissítést'
+M_u_handoff_taken_en='the %s installer took the upgrade over'
+M_u_handoff_loop_hu='a telepítő átadása nem folytatható (a munkamappa vagy a lenyomat nem egyezik); indítsa újra a frissítést.'
+M_u_handoff_loop_en='the hand-over cannot go on (the work folder or the hash does not match); run the upgrade again.'
+M_u_guide_header_hu='OpenHDID frissítés %s → %s (%s): a kiadások frissítési teendői, a frissítési leírásból'
+M_u_guide_header_en='OpenHDID upgrade %s → %s (%s): the upgrade items of the releases, from the upgrade manifest'
+M_u_guide_only_hu='A(z) „%s” telepítés vezetett frissítése az 1.18.0-ban érkezik; addig kézzel, az UPGRADE.md szerint. A gépre szabott teendők: %s. Semmi nem változott.'
+M_u_guide_only_en='The guided upgrade of a "%s" installation comes with 1.18.0; until then by hand, after UPGRADE.md. The items for this host: %s. Nothing changed.'
+
+M_u_check_blocks_hu='a telepítés mostani állapotában hiba van, amit a frissítés nem javít (./install.sh check, ./install.sh fix):%s'
+M_u_check_blocks_en='the installation as it is has an error the upgrade does not fix (./install.sh check, ./install.sh fix):%s'
+M_u_web_not_running_hu='a web szolgáltatás nem fut; a frissítés futó telepítésről indul (docker compose up -d, majd újra).'
+M_u_web_not_running_en='the web service is not running; the upgrade starts from a running installation (docker compose up -d, then again).'
+M_u_disk_folder_hu='kevés a szabad hely a telepítés mappájában (%s MB, kell %s MB a mentéshez): %s'
+M_u_disk_folder_en='too little free space in the installation folder (%s MB, the backup needs %s MB): %s'
+M_u_disk_docker_hu='kevés a szabad hely a Docker adatgyökerén (%s MB, kell %s MB az új image-hez): %s; a régi image-ek: docker image prune'
+M_u_disk_docker_en='too little free space on the Docker root (%s MB, the new image needs %s MB): %s; old images: docker image prune'
+M_u_requires_compose_hu='a frissítéshez Docker Compose %s vagy újabb kell (most: %s).'
+M_u_requires_compose_en='the upgrade needs Docker Compose %s or later (now: %s).'
+M_u_requires_memory_hu='a(z) %s profil %s GB memóriát kér, a gépen kb. %s GB van; a memóriaplafonok összege több lehet a gépnél (HOST-02).'
+M_u_requires_memory_en='the %s profile asks for %s GB of memory, the host has about %s GB; the memory limits may add up to more than the host (HOST-02).'
+M_u_ssh_no_tmux_hu='SSH-n fut tmux vagy screen nélkül: egy kapcsolatbontás a futást megszakíthatja (a kritikus lépéseket a telepítő védi, a --resume folytat); ajánlott: tmux'
+M_u_ssh_no_tmux_en='running over SSH without tmux or screen: a dropped connection may cut the run (the critical steps are shielded, --resume goes on); recommended: tmux'
+M_u_prechecks_ok_hu='a telepítés frissíthető (%s figyelmeztetés: ./install.sh check)'
+M_u_prechecks_ok_en='the installation can be upgraded (%s warning(s): ./install.sh check)'
+M_u_unknown_detector_hu='ismeretlen felismerő a frissítési leírásban: %s (újabb telepítő kell)'
+M_u_unknown_detector_en='unknown detector in the upgrade manifest: %s (this needs a newer installer)'
+
+M_u_env_crlf_hu='a(z) %s %s. sora Windows-sorvéget (CRLF) tartalmaz; alakítsa át (dos2unix), utána indítsa újra.'
+M_u_env_crlf_en='%s, line %s: a Windows line end (CRLF); convert the file (dos2unix), then run again.'
+M_u_env_export_hu='a(z) %s %s. sora „export ” előtaggal kezdődik, amit a Compose nem ismer; törölje az előtagot.'
+M_u_env_export_en='%s, line %s: starts with "export ", which Compose does not know; remove the prefix.'
+M_u_env_twice_hu='a(z) %s többször tartalmazza ugyanazt a kulcsot (%s); a Compose az utolsót veszi. Hagyjon meg egyet, utána indítsa újra.'
+M_u_env_twice_en='%s holds the same key more than once (%s); Compose takes the last one. Keep one, then run again.'
+M_u_env_backslash_hu='a(z) %s %s sora dupla idézőjelben fordított perjelet tartalmaz: a Compose a \\n-t sortörésnek veszi; aposztrófok között biztonságos.'
+M_u_env_backslash_en='%s, the %s line: a backslash in double quotes, which Compose reads as an escape (\\n is a line break); between apostrophes it is safe.'
+M_u_env_unset_note_hu='install.sh upgrade %s (%s): kikommentezve'
+M_u_env_unset_note_en='install.sh upgrade %s (%s): commented out'
+M_u_env_block_hu='install.sh upgrade %s (%s): a frissítés által felvett kulcsok'
+M_u_env_block_en='install.sh upgrade %s (%s): keys added by the upgrade'
+M_u_env_added_hu='%s: új kulcs a célkiadás példájából, a megjegyzésével'
+M_u_env_added_en='%s: a new key from the target release'"'"'s example, with its comment'
+M_u_env_added_sample_hu='%s: új, kommentált minta (nem hat, amíg ki nem tölti)'
+M_u_env_added_sample_en='%s: a new commented sample (no effect until you fill it in)'
+M_u_env_alias_hu='%s: új kulcs a régi %s értékével (nem a példa alapértékével)'
+M_u_env_alias_en='%s: a new key with the value of the old %s (not the example'"'"'s default)'
+M_u_env_unless_file_hu='%s: kommentként kerül be, mert a titokfájlja (%s_FILE) be van állítva'
+M_u_env_unless_file_en='%s: added as a comment, because its secret file (%s_FILE) is set'
+M_u_env_profile_hu='%s: a választott használati profil fájljai: %s'
+M_u_env_profile_en='%s: the chosen usage profile'"'"'s files: %s'
+M_u_env_profile_none_hu='%s: kommentként (kipróbálás, profil nélkül)'
+M_u_env_profile_none_en='%s: as a comment (trial, no profile)'
+M_u_env_removed_hu='%s: megszűnt kulcs, dátummal kikommentezve (nem törölve)'
+M_u_env_removed_en='%s: a removed key, commented out with a date (not deleted)'
+M_u_env_renamed_hu='%s → %s: az érték átmásolva, a régi sor kikommentezve'
+M_u_env_renamed_en='%s → %s: the value copied, the old line commented out'
+M_u_env_rename_conflict_hu='A(z) %s és az új %s is ki van töltve, eltérő értékkel. Melyik maradjon?'
+M_u_env_rename_conflict_en='Both %s and the new %s are set, to different values. Which one stays?'
+M_u_env_default_comment_hu='%s: a régi gyári érték (%s) kikommentezve, a profil adja'
+M_u_env_default_comment_en='%s: the old default (%s) commented out, the profile sets it'
+M_u_env_default_empty_hu='%s: a régi gyári érték (%s) helyett üres (az új alapérték hat)'
+M_u_env_default_empty_en='%s: empty instead of the old default (%s) (the new default applies)'
+M_u_env_default_value_hu='%s: a régi gyári érték (%s) helyett %s'
+M_u_env_default_value_en='%s: the old default (%s) replaced with %s'
+M_u_env_default_own_hu='%s: saját érték (%s), a régi gyári (%s) helyett: marad. Ellenőrizze, hogy az új profil mellett is helyes-e.'
+M_u_env_default_own_en='%s: an own value (%s) instead of the old default (%s): it stays. Check that it still fits the new profile.'
+M_u_env_secret_hu='%s: új jelszó generálva (hossz %s), a(z) %s újra létrejön vele'
+M_u_env_secret_en='%s: a new password generated (length %s), %s is created again with it'
+M_u_env_option_hu='%s = %s (a(z) %s döntés szerint)'
+M_u_env_option_en='%s = %s (decision %s)'
+M_u_secret_empty_hu='üres'
+M_u_secret_empty_en='empty'
+M_u_secret_set_hu='beállítva, hossz %s'
+M_u_secret_set_en='set, length %s'
+M_u_value_empty_hu='üres'
+M_u_value_empty_en='empty'
+
+M_u_answer_invalid_hu='a válaszfájl %s értéke (%s) nem választható; lehetőségek: %s'
+M_u_answer_invalid_en='the answers file'"'"'s %s value (%s) is not an option; options: %s'
+M_u_default_mark_hu='(alapértelmezett)'
+M_u_default_mark_en='(default)'
+M_u_choice_prompt_hu='Választás (1–%s, Enter: az alapértelmezett):'
+M_u_choice_prompt_en='Choice (1–%s, Enter: the default):'
+M_u_ack_intro_hu='Nyugtázandó (%s):'
+M_u_ack_intro_en='To acknowledge (%s):'
+M_u_ack_q_hu='Tudomásul vette, és elvégzi?'
+M_u_ack_q_en='Noted, and will you do it?'
+M_u_opt_overwrite_hu='felülírás (a régi másolat és a különbség megmarad)'
+M_u_opt_overwrite_en='overwrite (the old copy and the difference are kept)'
+M_u_opt_stop_hu='most nem frissítek'
+M_u_opt_stop_en='do not upgrade now'
+M_u_opt_keep_hu='marad, a terv szerint'
+M_u_opt_keep_en='keep it, as planned'
+M_u_opt_old_hu='a régi kulcs értéke'
+M_u_opt_old_en='the old key'"'"'s value'
+M_u_opt_new_hu='az új kulcs értéke'
+M_u_opt_new_en='the new key'"'"'s value'
+M_u_option_stop_hu='a(z) %s döntésnél a „most nem frissítek” lett választva; semmi nem változott.'
+M_u_option_stop_en='"do not upgrade now" was chosen at decision %s; nothing changed.'
+M_u_file_changed_hu='A(z) %s kézzel módosítva (a lenyomata egyik kiadottal sem egyezik); a különbség: %s. A saját módosítás helye a compose.override.yaml. Felülírjam?'
+M_u_file_changed_en='%s was changed by hand (its hash matches no released one); the difference: %s. Own changes belong in compose.override.yaml. Overwrite it?'
+M_u_file_stop_hu='a(z) %s kézi módosítása miatt a frissítés megállt (különbség: %s); vigye át a módosítást a compose.override.yaml-ba, utána indítsa újra.'
+M_u_file_stop_en='the upgrade stopped because of the hand-made change of %s (difference: %s); move the change to compose.override.yaml, then run again.'
+M_u_file_overwritten_hu='a(z) %s kézi módosítása felülíródik; a különbség: %s, a régi fájl a before/ mappában marad'
+M_u_file_overwritten_en='the hand-made change of %s is overwritten; the difference: %s, the old file stays in before/'
+M_u_profile_unknown_hu='a COMPOSE_FILE egy ismeretlen profilfájlt nevez meg: %s'
+M_u_profile_unknown_en='COMPOSE_FILE names an unknown profile file: %s'
+M_u_stage_ok_hu='jelölt fájlok és .env kész (%s .env-tétel); a futó rendszer változatlan'
+M_u_stage_ok_en='candidate files and .env ready (%s .env item(s)); the running system is unchanged'
+
+M_u_pull_failed_hu='az image-ek letöltése nem sikerült (%s). A Docker-démon proxyja: DOCKER-05 (TROUBLESHOOTING.md). Semmi nem változott.'
+M_u_pull_failed_en='pulling the images failed (%s). The Docker daemon'"'"'s proxy: DOCKER-05 (TROUBLESHOOTING.md). Nothing changed.'
+M_u_digest_mismatch_hu='a letöltött %s digestje nem az aláírt release.txt-é (%s); nem használom.'
+M_u_digest_mismatch_en='the pulled %s does not have the digest of the signed release.txt (%s); not used.'
+M_u_digest_ok_hu='%s: a digest az aláírt release.txt-é (%s)'
+M_u_digest_ok_en='%s: the digest is the signed release.txt'"'"'s (%s)'
+M_u_pull_local_hu='az image-ek nem tölthetők le, de mind megvan helyben (helyi kiadás, --from): ezeket használom'
+M_u_pull_local_en='the images cannot be pulled, but all of them are here (a local release, --from): these are used'
+M_u_pull_ok_hu='image-ek letöltve; a futó konténerek változatlanok'
+M_u_pull_ok_en='images pulled; the running containers are unchanged'
+M_u_config_failed_hu='a jelölt Compose-beállítás hibás (%s); semmi nem változott.'
+M_u_config_failed_en='the candidate Compose configuration has an error (%s); nothing changed.'
+M_u_check_env_failed_hu='a(z) %s szolgáltatás nem indulna a jelölt .env-vel: %s. Javítsa a .env-et, utána indítsa újra; semmi nem változott.'
+M_u_check_env_failed_en='the %s service would not start with the candidate .env: %s. Fix .env, then run again; nothing changed.'
+M_u_check_env_ok_hu='minden szolgáltatás induláskori ellenőrzése rendben az új image-dzsel'
+M_u_check_env_ok_en='every service'"'"'s start check passes with the new image'
+M_u_connect_failed_hu='a(z) %s nem kapcsolódik a jelölt beállításokkal: %s. Semmi nem változott.'
+M_u_connect_failed_en='%s cannot connect with the candidate settings: %s. Nothing changed.'
+M_u_connect_new_stores_hu='a frissítés hozza létre, a kapcsolatát az indítás utáni ellenőrzés nézi: %s'
+M_u_connect_new_stores_en='the upgrade creates it, its connection is checked after the start: %s'
+M_u_connect_ok_hu='az adatbázis és a Valkey elérhető (SCAN és UNLINK vagy DEL engedélyezve)'
+M_u_connect_ok_en='the database and Valkey answer (SCAN and UNLINK or DEL allowed)'
+M_u_eval_failed_hu='a jelölt Compose-beállítás nem jó: %s'
+M_u_eval_failed_en='the candidate Compose configuration is not right: %s'
+M_u_override_shadow_hu='Egy saját Compose-fájl felülírja, amit a kiadás beállít:\n%s\nÍgy maradhat (a saját fájl hat), vagy előbb igazítja?'
+M_u_override_shadow_en='An own Compose file overrides what the release sets:\n%s\nKeep it (the own file applies), or adjust it first?'
+M_u_override_stop_hu='a saját Compose-fájl miatt a frissítés megállt; igazítsa, utána indítsa újra. Semmi nem változott.'
+M_u_override_stop_en='the upgrade stopped because of the own Compose file; adjust it, then run again. Nothing changed.'
+M_u_override_kept_hu='a saját Compose-fájl felülírásai maradnak (ezt a terv tudja)'
+M_u_override_kept_en='the own Compose file'"'"'s overrides stay (the plan knows it)'
+M_u_probe_failed_hu='az új image szondái nem futottak le (adatbázis?); semmi nem változott.'
+M_u_probe_failed_en='the new image'"'"'s probes did not run (the database?); nothing changed.'
+M_u_migrate_status_failed_hu='a függő migrációk listája nem kérdezhető le az új image-dzsel; semmi nem változott.'
+M_u_migrate_status_failed_en='the pending migrations cannot be listed with the new image; nothing changed.'
+M_u_validate_ok_hu='a jelölt az új image-dzsel rendben (%s függő migráció)'
+M_u_validate_ok_en='the candidate passes with the new image (%s pending migration(s))'
+
+M_u_plan_title_hu='Frissítés %s → %s (%s, projekt: %s)'
+M_u_plan_title_en='Upgrade %s → %s (%s, project: %s)'
+M_u_plan_path_hu='köztes kiadások: %s'
+M_u_plan_path_en='releases on the way: %s'
+M_u_plan_sums_hu='SHA256SUMS lenyomata: %s; az image digestje: %s'
+M_u_plan_sums_en='SHA256SUMS hash: %s; the image digest: %s'
+M_u_plan_quiet_0_hu='menet: mentés futás közben, utána a szolgáltatások újraindulnak (néhány másodperc)'
+M_u_plan_quiet_0_en='course: backup while running, then the services restart (a few seconds)'
+M_u_plan_quiet_1_hu='menet: az ütemező leáll, mentés, csere, az ütemező régi zárjai törölve, indítás'
+M_u_plan_quiet_1_en='course: the scheduler stops, backup, swap, the scheduler'"'"'s old locks cleared, start'
+M_u_plan_quiet_2_hu='menet: karbantartási mód (a felület 503-at ad), a feldolgozók leállnak (egy futó átvétel megvárva, legfeljebb 21 perc), mentés, csere, migráció, indítás; a kiesés a mentés és a migráció hosszától függ'
+M_u_plan_quiet_2_en='course: maintenance mode (the site answers 503), the workers stop (a running sync awaited, 21 minutes at most), backup, swap, migration, start; the downtime depends on the backup and the migration'
+M_u_plan_downtime_hu='leállási osztály: %s'
+M_u_plan_downtime_en='downtime class: %s'
+M_u_plan_signout_none_hu='kiléptetés: nincs'
+M_u_plan_signout_none_en='sign-out: none'
+M_u_plan_signout_all_hu='kiléptetés: mindenki egyszer újra belép:'
+M_u_plan_signout_all_en='sign-out: everybody signs in once more:'
+M_u_plan_signout_remember_hu='kiléptetés: az „emlékezz rám” sütik érvényüket vesztik:'
+M_u_plan_signout_remember_en='sign-out: the "remember me" cookies stop working:'
+M_u_plan_backup_hu='mentés: backup/<időbélyeg>_frissites-%s-%s (védett: az éjjeli forgatás nem törli), ellenőrizve'
+M_u_plan_backup_en='backup: backup/<stamp>_frissites-%s-%s (protected: the nightly rotation keeps it), checked'
+M_u_plan_files_hu='fájlcsere: %s (a régiek a before/ mappába)'
+M_u_plan_files_en='files swapped: %s (the old ones to before/)'
+M_u_plan_env_hu='.env és db.env:'
+M_u_plan_env_en='.env and db.env:'
+M_u_plan_none_hu='nincs változás'
+M_u_plan_none_en='no change'
+M_u_plan_migrations_hu='migrációk: %s függő; a kiadások szerint:'
+M_u_plan_migrations_en='migrations: %s pending; by release:'
+M_u_plan_recreate_hu='újra létrejön: %s'
+M_u_plan_recreate_en='created again: %s'
+M_u_plan_recreate_all_hu='minden szolgáltatás újra létrejön'
+M_u_plan_recreate_all_en='every service is created again'
+M_u_plan_locks_hu='az ütemező régi zárjai leállított ütemező mellett törlődnek (schedule:clear-cache)'
+M_u_plan_locks_en='the scheduler'"'"'s old locks are cleared while it is stopped (schedule:clear-cache)'
+M_u_plan_drain_hu='a sor a régi image-dzsel kiürül a csere előtt (egy sorba tett osztály változott)'
+M_u_plan_drain_en='the queue is drained with the old image before the swap (a queued class changed)'
+M_u_plan_fixes_hu='a frissítés után: ./install.sh fix --only %s'
+M_u_plan_fixes_en='after the upgrade: ./install.sh fix --only %s'
+M_u_plan_before_hu='teendők és tudnivalók előtte:'
+M_u_plan_before_en='to do and to know before:'
+M_u_plan_after_hu='teendők utána (a teendok.txt-be is):'
+M_u_plan_after_en='to do after (in teendok.txt too):'
+M_u_plan_external_hu='a gépen kívüli teendők:'
+M_u_plan_external_en='outside this host:'
+M_u_plan_notes_hu='változott működés:'
+M_u_plan_notes_en='changed behaviour:'
+M_u_plan_warnings_hu='figyelmeztetések:'
+M_u_plan_warnings_en='warnings:'
+M_u_plan_rollback_hu='visszalépés: ./install.sh upgrade --rollback (%s)'
+M_u_plan_rollback_en='rollback: ./install.sh upgrade --rollback (%s)'
+M_u_plan_rollback_restore_hu='a migráció után a mentésből: a mentés óta keletkezett adat elveszik, és mindenki kilép'
+M_u_plan_rollback_restore_en='after the migration from the backup: data written since the backup is lost, and everybody signs out'
+M_u_plan_rollback_files_hu='a fájlok és a .env visszaállítása, adatvesztés és kiléptetés nélkül'
+M_u_plan_rollback_files_en='the files and .env restored, no data lost, nobody signed out'
+M_u_plan_db_images_hu='az adatbázis- és a Valkey-image visszalépéskor sem lesz régebbi (a régebbi Valkey nem olvassa az újabb adatfájlt)'
+M_u_plan_db_images_en='the database and Valkey images never go back to older ones (an older Valkey cannot read the newer data file)'
+M_u_plan_hash_hu='A terv lenyomata (--plan-hash): %s'
+M_u_plan_hash_en='The plan hash (--plan-hash): %s'
+M_u_blocked_hu='A frissítés előtt kézi teendő kell (kód: 5); semmi nem változott:'
+M_u_blocked_en='A manual step is needed before the upgrade (exit 5); nothing changed:'
+M_u_missing_answers_hu='Döntés vagy nyugtázás hiányzik; vegye fel a válaszfájlba (%s, chmod 600):'
+M_u_missing_answers_en='A decision or an acknowledgement is missing; add it to the answers file (%s, chmod 600):'
+M_u_missing_short_hu='hiányzó válasz; semmi nem változott.'
+M_u_missing_short_en='an answer is missing; nothing changed.'
+M_u_yes_needs_hash_hu='a --yes mellé a --plan-hash is kell (a --plan-only írja ki): a felügyelet nélküli futás csak a jóváhagyott tervet hajtja végre.'
+M_u_yes_needs_hash_en='--yes needs --plan-hash too (--plan-only prints it): an unattended run carries out only the approved plan.'
+M_u_hash_differs_hu='a jóváhagyott terv lenyomata %s, a mostani terv lenyomata %s: a terv változott, nézze át újra (--plan-only). Semmi nem változott.'
+M_u_hash_differs_en='the approved plan hash is %s, the present plan'"'"'s is %s: the plan changed, review it again (--plan-only). Nothing changed.'
+M_u_hash_approved_hu='a terv lenyomata egyezik a jóváhagyottal'
+M_u_hash_approved_en='the plan hash matches the approved one'
+M_u_no_terminal_hu='terminál nélkül a jóváhagyáshoz --yes --plan-hash kell; semmi nem változott.'
+M_u_no_terminal_en='without a terminal the approval needs --yes --plan-hash; nothing changed.'
+M_u_no_installation_hu='a(z) %s mappában nincs .env: ez nem egy telepítés mappája (--install-dir).'
+M_u_no_installation_en='folder %s holds no .env: it is not an installation folder (--install-dir).'
+M_u_in_progress_hu='egy frissítés már folyamatban van (%s, lépés: %s): ./install.sh upgrade --status, --resume vagy --rollback.'
+M_u_in_progress_en='an upgrade is in progress already (%s, step: %s): ./install.sh upgrade --status, --resume or --rollback.'
+
+M_u_signal_deferred_hu='a megszakítás a lépés végén hat (a lépés közbeni leállás félkész állapotot hagyna)'
+M_u_signal_deferred_en='the interruption takes effect at the end of the step (stopping in the middle would leave a half state)'
+M_u_interrupted_hu='megszakítva egy lépés után'
+M_u_interrupted_en='interrupted after a step'
+M_u_stopped_next_hu='A frissítés megállt; hol tart és mi a következő: %s'
+M_u_stopped_next_en='The upgrade stopped; where it is and what is next: %s'
+M_u_state_lost_hu='a futás adatai hiányoznak (%s); csak a --rollback választható.'
+M_u_state_lost_en='the run'"'"'s data is missing (%s); only --rollback is left.'
+M_u_down_failed_hu='a karbantartási mód nem kapcsolható be (php artisan down).'
+M_u_down_failed_en='maintenance mode cannot be turned on (php artisan down).'
+M_u_maintenance_on_hu='karbantartási mód: a felület 503-at ad, a /up zöld marad'
+M_u_maintenance_on_en='maintenance mode: the site answers 503, /up stays green'
+M_u_maintenance_off_hu='karbantartási mód kikapcsolva'
+M_u_maintenance_off_en='maintenance mode off'
+M_u_stop_failed_hu='a(z) %s nem állt le (docker compose ps).'
+M_u_stop_failed_en='%s did not stop (docker compose ps).'
+M_u_sync_wait_hu='egy ügyféltörzs-átvétel fut: megvárom (legfeljebb 21 perc)'
+M_u_sync_wait_en='a directory sync is running: waiting for it (21 minutes at most)'
+M_u_sync_timeout_hu='az ügyféltörzs-átvétel nem fejeződött be időben; a frissítés később újra indítható. Semmi nem változott.'
+M_u_sync_timeout_en='the directory sync did not finish in time; run the upgrade again later. Nothing changed.'
+M_u_drain_hu='a sor kiürítése a régi image-dzsel (egy sorba tett osztály változik)'
+M_u_drain_en='draining the queue with the old image (a queued class changes)'
+M_u_drain_failed_hu='a sor kiürítése nem sikerült; semmi nem változott.'
+M_u_drain_failed_en='draining the queue failed; nothing changed.'
+M_u_drain_left_hu='a sorban maradt feladat a kiürítés után; semmi nem változott.'
+M_u_drain_left_en='jobs remain in the queue after the drain; nothing changed.'
+M_u_quiet_done_1_hu='az ütemező leállítva'
+M_u_quiet_done_1_en='the scheduler stopped'
+M_u_quiet_done_2_hu='csendes állapot: karbantartás, a feldolgozók és az ütemező leállítva'
+M_u_quiet_done_2_en='quiet: maintenance, the workers and the scheduler stopped'
+M_u_unquiesced_hu='a szolgáltatások visszaindultak, a karbantartás kikapcsolva; semmi nem változott.'
+M_u_unquiesced_en='the services are back up, maintenance off; nothing changed.'
+M_u_backup_failed_hu='a mentés nem sikerült (%s)'
+M_u_backup_failed_en='the backup failed (%s)'
+M_u_backup_done_hu='mentés kész és ellenőrizve: backup/%s; a cserélendő fájlok a before/ mappában'
+M_u_backup_done_en='backup done and checked: backup/%s; the files to be swapped are in before/'
+M_u_swap_failed_hu='a(z) %s cseréje nem sikerült; a --resume befejezi, a --rollback visszaállít.'
+M_u_swap_failed_en='swapping %s failed; --resume completes it, --rollback restores.'
+M_u_swapped_hu='a fájlok kicserélve (fájlonként atomi átnevezéssel, lemezre ürítve)'
+M_u_swapped_en='the files swapped (one atomic rename each, flushed to the disk)'
+M_u_locks_failed_hu='az ütemező zárjai nem törölhetők (schedule:clear-cache); a --resume újrapróbálja.'
+M_u_locks_failed_en='the scheduler'"'"'s locks cannot be cleared (schedule:clear-cache); --resume tries again.'
+M_u_locks_done_hu='az ütemező régi zárjai törölve'
+M_u_locks_done_en='the scheduler'"'"'s old locks cleared'
+M_u_recreate_failed_hu='a(z)%s nem jött létre egészségesen (docker compose logs).'
+M_u_recreate_failed_en='%s did not come up healthy (docker compose logs).'
+M_u_recreated_hu='újra létrehozva és egészséges: %s'
+M_u_recreated_en='created again and healthy: %s'
+M_u_migrating_hu='migráció fut (%s függő; leválasztott konténerben, a Ctrl-C nem szakítja meg)'
+M_u_migrating_en='migrating (%s pending; in a detached container, Ctrl-C does not stop it)'
+M_u_migrate_failed_hu='a migráció hibával állt meg (kód: %s); a félig lefutott migráció újrafuttatása nem biztonságos: ./install.sh upgrade --rollback (a napló: .install/).'
+M_u_migrate_failed_en='the migration stopped with an error (code: %s); running a half-done migration again is not safe: ./install.sh upgrade --rollback (the log: .install/).'
+M_u_migrate_64_hu='a migráció 64-es kóddal állt meg: élesben demóadat van az adatbázisban (TROUBLESHOOTING.md, BIZ-03); ./install.sh upgrade --rollback'
+M_u_migrate_64_en='the migration stopped with code 64: the production database holds demo data (TROUBLESHOOTING.md, BIZ-03); ./install.sh upgrade --rollback'
+M_u_migrated_hu='migráció kész'
+M_u_migrated_en='migration done'
+M_u_start_failed_hu='a szolgáltatások nem indultak el egészségesen (docker compose ps, docker compose logs).'
+M_u_start_failed_en='the services did not start healthy (docker compose ps, docker compose logs).'
+M_u_up_failed_hu='a karbantartási mód nem kapcsolható ki (php artisan up).'
+M_u_up_failed_en='maintenance mode cannot be turned off (php artisan up).'
+M_u_started_hu='a szolgáltatások futnak az új verzióval'
+M_u_started_en='the services run the new version'
+M_u_check_failed_hu='Az ellenőrzés %s hibát talált (fent). A frissítés magától nem lép vissza.'
+M_u_check_failed_en='The check found %s error(s) (above). The upgrade does not step back on its own.'
+M_u_rollback_offer_hu='Visszalépés: ./install.sh upgrade --rollback (%s); a hiba javítása után a --resume befejezi.'
+M_u_rollback_offer_en='Rollback: ./install.sh upgrade --rollback (%s); after fixing the error --resume finishes.'
+M_u_checked_hu='ellenőrzés rendben (%s figyelmeztetés)'
+M_u_checked_en='check passed (%s warning(s))'
+M_u_todo_header_hu='OpenHDID frissítés %s → %s (%s): utólagos teendők'
+M_u_todo_header_en='OpenHDID upgrade %s → %s (%s): what is left to do'
+M_u_done_hu='Kész: %s → %s. Mentés: backup/%s, a régi fájlok: %s; a régi image-ek megmaradnak (docker image ls). Visszalépés: ./install.sh upgrade --rollback'
+M_u_done_en='Done: %s → %s. Backup: backup/%s, the old files: %s; the old images stay (docker image ls). Rollback: ./install.sh upgrade --rollback'
+M_u_fix_after_hu='A választott átállás most következik: ./install.sh fix --only %s'
+M_u_fix_after_en='The chosen switch comes now: ./install.sh fix --only %s'
+
+M_u_status_none_hu='Nincs folyamatban frissítés.'
+M_u_status_none_en='No upgrade in progress.'
+M_u_status_last_hu='Nincs folyamatban frissítés. Az utolsó: %s → %s (%s), mentés: backup/%s'
+M_u_status_last_en='No upgrade in progress. The last one: %s → %s (%s), backup: backup/%s'
+M_u_status_run_hu='Folyamatban lévő frissítés: %s (%s → %s, indult: %s)'
+M_u_status_run_en='Upgrade in progress: %s (%s → %s, started: %s)'
+M_u_status_step_hu='utolsó kész lépés: %s (%s)'
+M_u_status_step_en='last step done: %s (%s)'
+M_u_status_backup_hu='mentés: %s'
+M_u_status_backup_en='backup: %s'
+M_u_status_maintenance_hu='karbantartási mód: %s'
+M_u_status_maintenance_en='maintenance mode: %s'
+M_u_status_migrate_hu='migráció: %s'
+M_u_status_migrate_en='migration: %s'
+M_u_status_only_rollback_hu='a migráció hibával állt meg: csak a visszalépés választható (./install.sh upgrade --rollback)'
+M_u_status_only_rollback_en='the migration stopped with an error: only the rollback is left (./install.sh upgrade --rollback)'
+M_u_status_resume_hu='folytatás: ./install.sh upgrade --resume (a fájlcsere előtt a munkamappa telepítőjével)'
+M_u_status_resume_en='go on: ./install.sh upgrade --resume (before the file swap with the work folder'"'"'s installer)'
+M_u_status_rollback_hu='visszalépés: ./install.sh upgrade --rollback'
+M_u_status_rollback_en='step back: ./install.sh upgrade --rollback'
+M_u_nothing_to_resume_hu='nincs megszakadt frissítés, amit folytatni lehetne.'
+M_u_nothing_to_resume_en='no interrupted upgrade to go on with.'
+M_u_resume_after_failed_migration_hu='a migráció hibával állt meg: a félig lefutott migráció újrafuttatása nem biztonságos, csak a --rollback választható.'
+M_u_resume_after_failed_migration_en='the migration stopped with an error: running a half-done migration again is not safe, only --rollback is left.'
+M_u_env_lost_hu='a .env üres vagy hiányos, és a before/ mappában sincs; állítsa vissza a mentésből (./backup.sh restore).'
+M_u_env_lost_en='.env is empty or incomplete, and before/ has none; restore it from the backup (./backup.sh restore).'
+M_u_env_restored_hu='a .env üres vagy hiányos volt (áramszünet?): a before/ mappából visszaállítva'
+M_u_env_restored_en='.env was empty or incomplete (a power cut?): restored from before/'
+M_u_resuming_hu='Folytatás: %s, az utolsó kész lépés után (%s)'
+M_u_resuming_en='Going on: %s, after the last step done (%s)'
+M_u_nothing_to_rollback_hu='nincs frissítés, amiből vissza lehetne lépni.'
+M_u_nothing_to_rollback_en='no upgrade to step back from.'
+M_u_before_missing_hu='a frissítés előtti fájlok hiányoznak (%s); kézi visszaállítás: ./backup.sh restore.'
+M_u_before_missing_en='the files from before the upgrade are missing (%s); restore by hand: ./backup.sh restore.'
+M_u_rollback_title_hu='Visszalépés %s → %s'
+M_u_rollback_title_en='Rollback %s → %s'
+M_u_rollback_nothing_hu='a frissítés a mentés előtt állt meg: a szolgáltatások visszaindulnak, adat nem változott'
+M_u_rollback_nothing_en='the upgrade stopped before the backup: the services start again, no data changed'
+M_u_rollback_backup_hu='mentés: backup/%s (%s órás)'
+M_u_rollback_backup_en='backup: backup/%s (%s hours old)'
+M_u_rollback_data_loss_hu='a migráció lefutott: az adatbázis és a storage a mentésből jön vissza, a mentés óta keletkezett adat elveszik'
+M_u_rollback_data_loss_en='the migration ran: the database and the storage come back from the backup, data written since the backup is lost'
+M_u_rollback_signout_hu='mindenki kilép (az új image sématűrő kiléptetésével a régi sémán)'
+M_u_rollback_signout_en='everybody signs out (the new image'"'"'s schema-tolerant sign-out on the old schema)'
+M_u_rollback_backup_bad_hu='a mentés (backup/%s) nem ép; a visszalépés nem indul, semmi nem változott.'
+M_u_rollback_backup_bad_en='the backup (backup/%s) is damaged; the rollback does not start, nothing changed.'
+M_u_rollback_image_hu='a régi image (%s) nincs meg és nem tölthető le; semmi nem változott.'
+M_u_rollback_image_en='the old image (%s) is missing and cannot be pulled; nothing changed.'
+M_u_rollback_old_q_hu='A mentés %s órás. A visszalépéshez írja be: visszalépés >'
+M_u_rollback_old_q_en='The backup is %s hours old. To step back, type: rollback >'
+M_u_rollback_word_hu='visszalépés'
+M_u_rollback_word_en='rollback'
+M_u_rollback_restore_failed_hu='az adatok visszaállítása nem sikerült (backup/%s); a backup.sh hibaüzenete fent, a napló: .install/'
+M_u_rollback_restore_failed_en='restoring the data failed (backup/%s); backup.sh'"'"'s message above, the log: .install/'
+M_u_rollback_data_done_hu='az adatbázis és a storage visszaállítva, mindenki kiléptetve'
+M_u_rollback_data_done_en='the database and the storage restored, everybody signed out'
+M_u_rollback_db_image_kept_hu='az újabb adatbázis- vagy Valkey-image marad: %s'
+M_u_rollback_db_image_kept_en='the newer database or Valkey image stays: %s'
+M_u_rollback_files_done_hu='a frissítés előtti fájlok és a .env visszaállítva'
+M_u_rollback_files_done_en='the files and .env from before the upgrade restored'
+M_u_rolled_back_hu='Visszalépve: a(z) %s fut. Ellenőrzés: ./install.sh check (a compose.yaml az újabb adatbázis-image miatt FILES-07 figyelmeztetést adhat).'
+M_u_rolled_back_en='Stepped back: %s runs. Check: ./install.sh check (compose.yaml may give a FILES-07 warning for the newer database image).'
+
+M_u_doc_unreleased_hu='címke kiadás nélkül, célnak nem választható'
+M_u_doc_unreleased_en='a tag without a release, not a target'
+M_u_doc_defective_hu='hibás kiadás, helyette: %s'
+M_u_doc_defective_en='a faulty release, instead: %s'
+M_u_doc_release_hu='Leállás: %s; a két alkalmazásgép gördülően frissíthető: %s'
+M_u_doc_release_en='Downtime: %s; the two application hosts can upgrade one after the other: %s'
+M_u_downtime_restart_hu='az alkalmazás újraindul (néhány másodperc)'
+M_u_downtime_restart_en='the application restarts (a few seconds)'
+M_u_downtime_scheduler_stop_hu='az ütemező a frissítés idejére leáll'
+M_u_downtime_scheduler_stop_en='the scheduler stops during the upgrade'
+M_u_downtime_recreate_hu='minden szolgáltatás újra létrejön'
+M_u_downtime_recreate_en='every service is created again'
+M_u_downtime_db_restart_hu='az adatbázis vagy a Valkey újraindul (rövid kiesés)'
+M_u_downtime_db_restart_en='the database or Valkey restarts (a short outage)'
+M_u_downtime_maintenance_hu='karbantartási mód a frissítés idejére'
+M_u_downtime_maintenance_en='maintenance mode during the upgrade'
+M_u_rolling_yes_hu='igen'
+M_u_rolling_yes_en='yes'
+M_u_rolling_no_hu='nem, egy karbantartási ablakban'
+M_u_rolling_no_en='no, in one maintenance window'
+M_u_doc_signout_hu='Kiléptetés: %s'
+M_u_doc_signout_en='Sign-out: %s'
+M_u_doc_default_hu='%s: a régi gyári érték (%s) cseréje, csak pontos egyezésnél'
+M_u_doc_default_en='%s: the old default (%s) replaced, on an exact match only'
+M_u_doc_image_db_hu='A(z) %s image-e változik: a konténer újra létrejön'
+M_u_doc_image_db_en='The %s image changes: the container is created again'
+M_u_doc_service_add_hu='Új szolgáltatás: %s'
+M_u_doc_service_add_en='New service: %s'
+M_u_doc_recreate_all_hu='Minden szolgáltatás újra létrejön'
+M_u_doc_recreate_all_en='Every service is created again'
+M_u_doc_locks_hu='Az ütemező régi zárjai leállított ütemező mellett törlődnek'
+M_u_doc_locks_en='The scheduler'"'"'s old locks are cleared while it is stopped'
+M_u_doc_queue_hu='Egy sorba tett osztály változik: a sor a régi image-dzsel kiürül'
+M_u_doc_queue_en='A queued class changes: the queue is drained with the old image'
+M_u_doc_manual_before_hu='Előtte'
+M_u_doc_manual_before_en='Before'
+M_u_doc_manual_after_hu='Utána'
+M_u_doc_manual_after_en='After'
+M_u_doc_manual_external_hu='A gépen kívül'
+M_u_doc_manual_external_en='Outside the host'
+M_u_doc_decide_hu='(döntés a tervben)'
+M_u_doc_decide_en='(a decision in the plan)'
+M_u_doc_env_add_hu='Új kulcs: %s'
+M_u_doc_env_add_en='New key: %s'
+M_u_doc_env_remove_hu='Megszűnt kulcs: %s'
+M_u_doc_env_remove_en='Removed key: %s'
+M_u_doc_migrations_hu='Migráció: %s'
+M_u_doc_migrations_en='Migrations: %s'
+
 # ===== main =======================================================================================
 
 need_value() { [[ $# -ge 2 && -n $2 ]] || die "$(msg i_option_value "$1")"; }
 
 while [[ $# -gt 0 ]]; do
+    # The upgrade's own arguments travel with its hand-over to the target's installer.
+    if [[ $COMMAND == upgrade && $1 != --install-dir && $1 != --handoff ]]; then
+        UPG_ARGS+=("$1")
+        [[ $1 != --version && $1 != --answers && $1 != --from && $1 != --lang && $1 != --plan-hash && $1 != --trust-from && $1 != --since && $1 != --until ]] || UPG_ARGS+=("${2:-}")
+    fi
     case $1 in
-        install | check | fix | report) COMMAND=$1; shift ;;
+        install | check | fix | report | upgrade) COMMAND=$1; UPG_ARGS=(); shift ;;
+        doc) [[ $COMMAND == upgrade ]] || die "$(msg i_unknown_option "$1")"; UPG_MODE=doc; shift ;;
+        --status) UPG_MODE=status; shift ;;
+        --resume) UPG_MODE=resume; shift ;;
+        --rollback) UPG_MODE=rollback; shift ;;
+        --plan-only) UPG_PLAN_ONLY=1; shift ;;
+        --plan-hash) need_value "$@"; UPG_PLAN_HASH=$2; shift 2 ;;
+        --trust-from) need_value "$@"; [[ $2 =~ ^[0-9a-f]{64}$ ]] || die "$(msg i_unknown_option "--trust-from $2")"; UPG_TRUST_FROM=$2; shift 2 ;;
+        --install-dir) need_value "$@"; UPG_INSTALL_DIR=$2; shift 2 ;;
+        --handoff) need_value "$@"; [[ $2 =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]{8}-[0-9]{6}$ ]] || die "$(msg i_unknown_option "--handoff $2")"; UPG_HANDOFF=$2; shift 2 ;;
+        --since) need_value "$@"; UPG_SINCE=$2; shift 2 ;;
+        --changelog) UPG_CHANGELOG=1; shift ;;
+        --until) need_value "$@"; UPG_UNTIL=$2; shift 2 ;;
         --profile) need_value "$@"; PROFILE_OPT=$2; shift 2 ;;
         --role) need_value "$@"; ROLE_OPT=$2; shift 2 ;;
         --answers) need_value "$@"; ANSWERS_FILE=$2; shift 2 ;;
@@ -6212,9 +8652,21 @@ if [[ -z $UI_LANG ]]; then
     fi
 fi
 
+# The guided upgrade may work on another folder than the script's (the one-time bootstrap from a
+# downloaded installer, and the hand-over to the target's installer).
+if [[ -n $UPG_INSTALL_DIR ]]; then
+    [[ $COMMAND == upgrade ]] || die "$(msg i_unknown_option --install-dir)"
+    [[ $UPG_INSTALL_DIR == /* && -d $UPG_INSTALL_DIR && -f $UPG_INSTALL_DIR/compose.yaml ]] || upg_refuse "$(msg u_no_installation "$UPG_INSTALL_DIR")"
+    DIR=$(cd -- "$UPG_INSTALL_DIR" && pwd -P)
+    cd "$DIR"
+    STATE_DIR="$DIR/.install"
+fi
+[[ $UPG_MODE == run || $COMMAND == upgrade ]] || die "$(msg i_unknown_option "$UPG_MODE")"
+
 case $COMMAND in
     install) cmd_install ;;
     check) cmd_check ;;
     fix) cmd_fix ;;
     report) cmd_report ;;
+    upgrade) cmd_upgrade ;;
 esac

@@ -31,7 +31,9 @@ x-logging: &logging
 
 x-app: &app
   image: ghcr.io/adamfhun/openhdid:${OPENHDID_VERSION:?Set OPENHDID_VERSION in .env}
-  env_file: [.env]
+  # The guided upgrade (install.sh upgrade) points these at its candidate files to check them
+  # with the new image before anything changes; unset, they are the installation's own.
+  env_file: ["${OPENHDID_ENV_FILE:-.env}"]
   # The sessions go to the session Valkey of the redis profile (valkey-sessions); the image falls
   # back to REDIS_HOST when the main Valkey is not the bundled one (an external REDIS_HOST).
   environment:
@@ -59,7 +61,7 @@ services:
     <<: *app
     command: migrate
     restart: "no"
-    env_file: [.env, db.env]
+    env_file: ["${OPENHDID_ENV_FILE:-.env}", "${OPENHDID_DB_ENV_FILE:-db.env}"]
     # One PHP process (memory_limit 256M) and the 64 MB /tmp.
     mem_limit: 384m
     depends_on:
@@ -103,6 +105,8 @@ services:
     command: [worker]
     # One PHP process (memory_limit 256M, restarted softly above 192 MB) and the 64 MB /tmp.
     mem_limit: 384m
+    # A job that is running finishes on stop (a mail or SMS send), as on Kubernetes.
+    stop_grace_period: 90s
 
   # A panelről indított ügyféltörzs-átvétel külön soron (EMD_SYNC_QUEUE=sync).
   sync-worker:
@@ -111,6 +115,8 @@ services:
     tmpfs:
       - /tmp:size=128m,mode=1777
     mem_limit: 448m
+    # A running directory sync may take EMD_SYNC_TIMEOUT (at most 1200 s) to finish on stop.
+    stop_grace_period: 1260s
 
   # Az ütemező (a cron helyett); pontosan egy példány fusson. Az ütemezett ügyféltörzs-átvétel és
   # a megőrzési tisztítás a háttérben fut: legfeljebb három PHP-folyamat egyszerre (256M egyenként).
@@ -120,13 +126,14 @@ services:
     tmpfs:
       - /tmp:size=128m,mode=1777
     mem_limit: 1g
+    stop_grace_period: 30s
 
   # Beépített adatbázis: COMPOSE_PROFILES=db. Külső MariaDB esetén a profil kimarad.
   mariadb:
-    image: mariadb:12.3.4@sha256:7a6c5d2070f93bb2b233ca818e46dc5ae2f25dd655f794e5216e36dba2d114a3
+    image: mariadb:12.3.4@sha256:627879448e584e4483ca080e2278c504e222324a745185b4e313a4e9a5ae3bba
     profiles: [db]
     restart: unless-stopped
-    env_file: [db.env]
+    env_file: ["${OPENHDID_DB_ENV_FILE:-db.env}"]
     # LOAD DATA LOCAL off on the server too: a restored dump (or any client) cannot make the server
     # read a file of the client's host. A command, not configs.content: a changed command makes a
     # plain "docker compose up -d" recreate the container. A compose.override.yaml that sets its own
@@ -163,7 +170,7 @@ services:
   # memóriaplafonja a Valkey maxmemory korlátja fölött hagy helyet az AOF-újraírásnak és a
   # puffereknek, így egy betelt tár sem fogyasztja el a gazdagép memóriáját.
   valkey:
-    image: valkey/valkey:9.2.1-alpine3.24@sha256:3ad5a213cb1bc2fd4a113c89b6248a88655a6bf1dda69519d04e03cd3e3d2742
+    image: valkey/valkey:9.2.1-alpine3.24@sha256:89a978dab433c98ba6dfcd06cb94a8adb57ccc465306d35e4e03bd3ce5083b66
     profiles: [redis]
     restart: unless-stopped
     command: [valkey-server, /etc/valkey/valkey.conf]
@@ -191,7 +198,7 @@ services:
   # pillanatkép: tervezett újraindításkor a Valkey leálláskor ment, így senki nem lép ki;
   # összeomláskor legfeljebb az utolsó öt perc új belépései vesznek el.
   valkey-sessions:
-    image: valkey/valkey:9.2.1-alpine3.24@sha256:3ad5a213cb1bc2fd4a113c89b6248a88655a6bf1dda69519d04e03cd3e3d2742
+    image: valkey/valkey:9.2.1-alpine3.24@sha256:89a978dab433c98ba6dfcd06cb94a8adb57ccc465306d35e4e03bd3ce5083b66
     profiles: [redis]
     restart: unless-stopped
     command: [valkey-server, /etc/valkey/valkey.conf]

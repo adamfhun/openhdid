@@ -8,6 +8,7 @@ use Filament\Notifications\Notification;
 use Filament\Notifications\NotificationMailbox;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Testing\TestResponse;
+use Livewire\Mechanisms\HandleComponents\CorruptComponentPayloadException;
 use Symfony\Component\HttpFoundation\Request;
 use Tests\TestCase;
 
@@ -165,5 +166,24 @@ function configFileWithEnv(string $name, array $env): array
                 $_SERVER[$key] = $serverValue;
             }
         }
+    }
+}
+
+/**
+ * A request on a placeholder that was never loaded. Since Livewire 4.4.12
+ * Livewire itself refuses everything but the lazy load there (a corrupt
+ * payload, 419 in production), and a Filament table's rendering hook may
+ * fail on the unmounted table first; older versions let the request reach
+ * the application's own check. Either way nothing may be shown or changed:
+ * the request is refused, or it gets the application's answer.
+ */
+function refusedOrAnswered(Closure $request): void
+{
+    try {
+        $request();
+    } catch (CorruptComponentPayloadException) {
+        test()->addToAssertionCount(1);
+    } catch (Error $error) {
+        expect($error->getMessage())->toContain('must not be accessed before initialization');
     }
 }

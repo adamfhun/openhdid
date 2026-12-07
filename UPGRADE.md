@@ -8,10 +8,78 @@ The commands run in the installation folder (`/opt/openhdid` in the examples), a
 
 ## Magyar
 
+### Vezetett frissítés: ./install.sh upgrade (az 1.17.0-tól)
+
+Az 1.17.0-tól egy parancs frissít, bármely kiadott verzióról bármely későbbire, a köztes kiadások
+összes teendőjével (a lenti kiadásonkénti lista a kiadás aláírt frissítési leírásából, az
+`upgrade.manifest`-ből készül). Előbb a terv; a jóváhagyás nélkül semmi nem változik:
+
+```sh
+cd /opt/openhdid
+./install.sh upgrade --plan-only    # a terv: kulcsok, fájlok, migrációk, leállás, kiléptetés, kézi teendők
+./install.sh upgrade                # ugyanez a terv, jóváhagyás után végrehajtva
+```
+
+A futás sorrendje: a kiadás fájljai a kulcs nélküli aláírással (Sigstore) ellenőrizve; a jelölt `.env`
+és fájlok külön mappában, a saját értékek érintetlenül (egy régi gyári értéket csak bájtra pontos egyezésnél
+cserél); az új image induláskori ellenőrzése és valódi adatbázis- és Valkey-kapcsolat a jelölttel; a
+terv és a jóváhagyás; csendesítés (szükség esetén karbantartási mód, a futó ügyféltörzs-átvétel megvárva);
+ellenőrzött mentés (`backup/<időbélyeg>_frissites-<forrás>-<cél>`, az éjjeli forgatás nem törli); atomi
+fájlcsere; migráció; indítás; ellenőrzés. A teendők, amelyek csak utána végezhetők, a
+`.install/upgrade/<futás>/teendok.txt` fájlba is kerülnek.
+
+Felügyelet nélkül (például változáskezelési ablakban): előbb `--plan-only`, majd
+`./install.sh upgrade --answers valaszok.txt --yes --plan-hash <a terv lenyomata>`. A döntések és a
+nyugtázások a válaszfájlba kerülnek (`UPGRADE_<ID>=<választás>`, `UPGRADE_ACK_<ID>=yes`, 600-as jog);
+a terv kiírja, melyik hiányzik. Más tervhez a futás 3-as kóddal, változtatás nélkül megáll.
+
+Megszakadt vagy visszavonandó frissítés: `./install.sh upgrade --status` megmondja, hol tart, a
+`--resume` folytatja, a `--rollback` visszalép. A migráció után a visszalépés a mentésből állít
+vissza: a mentés óta keletkezett adat elveszik, és mindenki egyszer kilép. Az adatbázis- és a
+Valkey-image visszalépéskor sem lesz régebbi (a régebbi Valkey nem olvassa az újabb adatfájlt).
+
+Hálózat: a mellékletek a `github.com` és az `objects.githubusercontent.com` felől jönnek (a héj
+`https_proxy`-ján át), az image-ek a `ghcr.io`-ról (a Docker-démon proxyján), az aláírás ellenőrzése
+a `tuf-repo-cdn.sigstore.dev`, a `rekor.sigstore.dev` és a `fulcio.sigstore.dev` felé megy (a héj
+`HTTPS_PROXY`-ján át). Kilépési kódok: 0 kész, 1 elutasítva (semmi nem változott), 2 egy változtatás
+után megállt (`--status`), 3 más a terv, 5 kézi teendő kell előtte.
+
+A két alkalmazásgépes 10k, az infra gép és a Kubernetes vezetett frissítése az 1.18.0-ban érkezik; addig
+a parancs a gépre szabott teendőlistát írja ki (`.install/upgrade/utmutato-<forrás>-<cél>.txt`), és a
+lenti kézi lépések érvényesek.
+
+#### Egyszeri átvezetés 1.16.x-es vagy régebbi telepítésről
+
+A régi telepítő még nem ismeri az `upgrade` parancsot: a cél telepítőjét egy üres ideiglenes mappába
+kell letölteni, az aláírását és a lenyomatát ellenőrizni, és onnan a telepítés mappájára indítani:
+
+```sh
+v=1.17.0
+w=$(mktemp -d) && cd "$w"
+base=https://github.com/adamfhun/openhdid/releases/download/v$v
+curl -fsSL -O "$base/install.sh" -O "$base/SHA256SUMS" -O "$base/SHA256SUMS.sigstore.json"
+chmod 755 "$w" && chmod 644 ./*
+docker run --rm --read-only --tmpfs /tmp -e HOME=/tmp -e HTTPS_PROXY -e NO_PROXY -v "$w:/w:ro" \
+  ghcr.io/sigstore/cosign/cosign:v3.1.6@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769 \
+  verify-blob --bundle /w/SHA256SUMS.sigstore.json \
+  --certificate-identity "https://github.com/adamfhun/openhdid/.github/workflows/release.yml@refs/tags/v$v" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com /w/SHA256SUMS
+grep ' install.sh$' SHA256SUMS | sha256sum -c -        # macOS: shasum -a 256 -c
+bash install.sh upgrade --install-dir /opt/openhdid --version $v
+```
+
+Az `install.sh` a fájlcserénél kerül a telepítés mappájába; a régi a `.install/upgrade/<futás>/before/`
+mappában marad. Utána a következő frissítés már `./install.sh upgrade`.
+
+### Kézi frissítés (tartalék)
+
+Az alábbi lépések a vezetett frissítés nélküli út: 1.16.x-ig minden telepítésen, és az 1.18.0-ig a két
+alkalmazásgépes 10k-ban, az infra gépen és a Kubernetesen.
+
 ### 1. Előkészítés
 
 ```sh
-v=1.16.3
+v=1.17.0
 cd /opt/openhdid
 base=https://github.com/adamfhun/openhdid/releases/download/v$v
 ```
@@ -310,12 +378,385 @@ kubectl apply -k kubernetes/overlays/20k      # a régi címke klónjában
 - Egy ütemezett feladat (például az ügyféltörzs tokenjének frissítése) a frissítés óta nem fut: a futás közben leállt ütemező zárja maradt meg; `./install.sh fix --only SCHED-01`, kézzel `docker compose exec scheduler php artisan schedule:clear-cache` (TROUBLESHOOTING.md 22. fejezet).
 - Bármi más: `./install.sh check`; hibabejelentéshez `./install.sh report` (kitakart csomag a gépen, sehová nem tölt fel).
 
+### Kiadásonkénti teendők (a frissítési leírásból)
+
+A vezetett frissítés ezeket a teendőket hajtja végre vagy kéri; kézi frissítésnél az átugrott kiadások
+pontjai is érvényesek. A lista generált (`./install.sh upgrade doc --lang hu`), kézzel ne szerkessze.
+
+<!-- install.sh upgrade doc --lang hu -->
+#### 1.17.0 (2026-12-07)
+
+- Leállás: az adatbázis vagy a Valkey újraindul (rövid kiesés); a két alkalmazásgép gördülően frissíthető: igen
+- Az image új parancsai a vezetett frissítéshez: check-connect (adatbázis és Valkey a jelölt beállításokkal) és upgrade-eval (a jelölt Compose-beállítás); a migrate szerep frissítés közben csak a frissítő hívására fut.
+- Az 1.17.0-tól az ./install.sh upgrade vezeti a frissítést (terv, jóváhagyás, ellenőrzött mentés, csere, migráció, ellenőrzés, visszalépés); a compose.yaml env_file sorai változóból jönnek, a worker, a sync-worker és az ütemező leállítási türelmi időt kap.
+- A(z) mariadb image-e változik: a konténer újra létrejön
+- A(z) valkey image-e változik: a konténer újra létrejön
+- A(z) valkey-sessions image-e változik: a konténer újra létrejön
+- Migráció: 0
+
+#### 1.16.3 (2026-12-02)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Migráció: 0
+
+#### 1.16.2 (2026-11-30)
+
+- Leállás: az adatbázis vagy a Valkey újraindul (rövid kiesés); a két alkalmazásgép gördülően frissíthető: igen
+- A(z) mariadb image-e változik: a konténer újra létrejön
+- A(z) valkey image-e változik: a konténer újra létrejön
+- A(z) valkey-sessions image-e változik: a konténer újra létrejön
+- Migráció: 0
+
+#### 1.16.1 (2026-11-23)
+
+- Leállás: az adatbázis vagy a Valkey újraindul (rövid kiesés); a két alkalmazásgép gördülően frissíthető: igen
+- A(z) mariadb image-e változik: a konténer újra létrejön
+- A(z) valkey image-e változik: a konténer újra létrejön
+- A(z) valkey-sessions image-e változik: a konténer újra létrejön
+- A Valkey 9.2 új formátumban írja az adatfájlját, amelyet a régebbi Valkey nem olvas: a visszalépés a Valkey-image-et nem állítja vissza.
+- Migráció: 0
+
+#### 1.16.0 (2026-11-19)
+
+- Leállás: az adatbázis vagy a Valkey újraindul (rövid kiesés); a két alkalmazásgép gördülően frissíthető: nem, egy karbantartási ablakban
+- A(z) valkey image-e változik: a konténer újra létrejön
+- A(z) valkey-sessions image-e változik: a konténer újra létrejön
+- Utána: Az ügyintézők a PIN-beállító ablakban már nem látják a PIN-t; ha személyesen szokták megmondani, kapcsolja be a PIN mutatását a beállításokban. „Egyedi PIN-ek” mellett a legrövidebb PIN legalább 6.
+- Új kulcs: `HDID_ERROR_MAIL_TO`, `HDID_ERROR_MAIL_STATUSES`
+- Migráció: 2
+
+#### 1.15.5 (2026-11-18)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: nem, egy karbantartási ablakban
+- A SESSION_SECURE_COOKIE, a SESSION_HTTP_ONLY, a HDID_CSP_ENABLED, a HDID_SSO_REQUIRE_SUBJECT és a CLIENT_LOGIN_REQUIRE_EMD üres sora ezentúl a bekapcsolt védelmet jelenti; kikapcsolni csak a kifejezett false kapcsolja.
+- Előtte: Élesben SESSION_HTTP_ONLY=false mellett a konténer nem indul: törölje a sort (vagy írja true-ra).
+- Migráció: 4
+
+#### 1.15.4 (2026-11-12)
+
+- Leállás: az adatbázis vagy a Valkey újraindul (rövid kiesés); a két alkalmazásgép gördülően frissíthető: igen
+- A(z) mariadb image-e változik: a konténer újra létrejön
+- Migráció: 0
+
+#### 1.15.3 (2026-11-09)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Migráció: 0
+
+#### 1.15.2 (2026-11-04)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Migráció: 0
+
+#### 1.15.1 (2026-11-03) – címke kiadás nélkül, célnak nem választható
+
+- Leállás: az adatbázis vagy a Valkey újraindul (rövid kiesés); a két alkalmazásgép gördülően frissíthető: nem, egy karbantartási ablakban
+- Kiléptetés: A munkamenetek, a második lépés és az „emlékezz rám” süti a telepítéshez kötött: mindenki egyszer kilép, és a korlátszámlálók nulláról indulnak.
+- A(z) mariadb image-e változik: a konténer újra létrejön
+- A(z) valkey image-e változik: a konténer újra létrejön
+- A(z) valkey-sessions image-e változik: a konténer újra létrejön
+- A kiléptetés és a visszaállítás a Valkey-ből csak a telepítés előtagja alatti kulcsokat törli (SCAN, UNLINK vagy DEL), FLUSHDB nélkül: a várakozó sorfeladatok megmaradnak.
+- Előtte: A külső Valkey alkalmazás-felhasználójának a SCAN és az UNLINK (vagy a DEL) parancs kell; a FLUSHDB már nem.
+- Előtte: Élesben EWS_VERIFY_TLS=false mellett a konténer nem indul: a belső CA-t tegye a ca mappába, és törölje a sort (vagy írja true-ra).
+- Az üres EWS_VERIFY_TLS sor ezentúl bekapcsolt tanúsítvány-ellenőrzést jelent; kikapcsolni csak a kifejezett false kapcsolja.
+- Utána: A testreszabott belépési levélsablont nézze át: a hivatkozás a törzsben maradjon, a tárgyban nem lehet.
+- Migráció: 5
+
+#### 1.15.0 (2026-10-26)
+
+- Leállás: az ütemező a frissítés idejére leáll; a két alkalmazásgép gördülően frissíthető: igen
+- Az ütemező régi zárjai leállított ütemező mellett törlődnek
+- Az ütemezett feladatok zárja a futási időhöz igazodik; a frissítés a régi, 24 órás zárat leállított ütemező mellett törli.
+- Munkamenet, gyorsítótár és sor még az adatbázisban: átállás most (leállással, egyszeri kiléptetéssel) vagy később a fix --only ENV-07 paranccsal.
+- Munkamenet, gyorsítótár és sor még az adatbázisban: átállás most (leállással, egyszeri kiléptetéssel) vagy később a fix --only ENV-07 paranccsal. (döntés a tervben)
+- Utána: A korábbi valkey-cli példák hibásak voltak (a jelszó a gazdagép héjából, argumentumként): helyesen REDISCLI_AUTH a web konténerből (TROUBLESHOOTING.md).
+- Migráció: 0
+
+#### 1.14.1 (2026-10-26)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Migráció: 0
+
+#### 1.14.0 (2026-10-26)
+
+- Leállás: az adatbázis vagy a Valkey újraindul (rövid kiesés); a két alkalmazásgép gördülően frissíthető: nem, egy karbantartási ablakban
+- Kiléptetés: A munkamenetek a külön munkamenet-Valkey-be kerülnek: mindenki egyszer kilép.
+- Új szolgáltatás: valkey-sessions
+- Minden szolgáltatás újra létrejön
+- `OPENHDID_NGINX_WORKERS`: a régi gyári érték (auto) cseréje, csak pontos egyezésnél
+- Az nginx kéréskorlátot (20/s, löket 100, 16 egyidejű kapcsolat) és kiszolgálónév-szűrést kap (APP_URL, OPENHDID_EXTRA_HOSTS); minden szolgáltatásnak memóriaplafonja van.
+- SMTP-n a STARTTLS kötelező: ha a levelezőkiszolgáló nem ismeri, a levél nem megy ki.
+- SMTP-n a STARTTLS kötelező: ha a levelezőkiszolgáló nem ismeri, a levél nem megy ki. (döntés a tervben)
+- A kéréskorlát forráscímenként számol: ha minden kérés egy címről jön (rootless Docker, terheléselosztó TRUSTED_PROXIES nélkül), adja meg a valódi kliens-címet (TRUSTED_PROXIES) vagy a kivételt (HDID_RATE_LIMIT_EXEMPT_NETWORKS).
+- TLS nélkül (terheléselosztó mögött) az ismeretlen kiszolgálónevű kérés elutasítva; a terheléselosztó felügyeletének címe az OPENHDID_MONITORING_ALLOW sorba kell.
+- Előtte: A fő Valkey új plafonja 256 MB (noeviction): ha most ennél többet használ, a sorfeladatok megállnak; emelje az OPENHDID_VALKEY_MAXMEMORY értékét.
+- Előtte: Külső Valkey mellett a munkamenetekhez egy második, allkeys-lru politikájú példány kell (REDIS_SESSION_*), a fő példányon noeviction.
+- Előtte: Az adatbázisban demóadat van: élesben a migráció 64-es kóddal megáll; üres adatbázissal kell újrakezdeni (TROUBLESHOOTING.md, BIZ-03).
+- Utána: Nézze át a szerepköröket az auditnaplóban (role.updated, role.created), és szükség esetén futtasd a hdid:make-admin parancsot.
+- A gépen kívül: A terheléselosztó felügyeleti címét vegye fel az OPENHDID_MONITORING_ALLOW sorba, különben a /health 403-at ad neki.
+- Új kulcs: `OPENHDID_NGINX_RATE_LIMIT`, `OPENHDID_NGINX_RATE_BURST`, `OPENHDID_NGINX_CONN_LIMIT`, `OPENHDID_NGINX_CLIENT_TIMEOUT`, `HDID_RATE_LIMIT_EXEMPT_NETWORKS`, `REDIS_SESSION_HOST`, `REDIS_SESSION_PORT`, `REDIS_SESSION_PASSWORD`, `REDIS_SESSION_USERNAME`, `REDIS_SESSION_DB`, `HDID_PRIORITY_QUEUE`, `MAIL_REQUIRE_TLS`
+- Migráció: 2
+
+#### 1.13.1 (2026-10-24)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Migráció: 0
+
+#### 1.13.0 (2026-10-24) – címke kiadás nélkül, célnak nem választható
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Migráció: 0
+
+#### 1.12.0 (2026-10-23)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Új kulcs: `CLIENT_ENTRA_TENANTS`
+- Migráció: 0
+
+#### 1.11.1 (2026-10-23)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Migráció: 0
+
+#### 1.11.0 (2026-10-23) – címke kiadás nélkül, célnak nem választható
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Utána: Ellenőrizze a saját Ozeki-átjárón a kézbesítési lekérdezés műveletét és állapotszavait (OZEKI_STATUS_ACTION, OZEKI_DELIVERED_STATUSES).
+- Új kulcs: `SMS_DELIVERY_CHECKS`, `OZEKI_STATUS_ACTION`, `OZEKI_DELIVERED_STATUSES`, `OZEKI_UNDELIVERED_STATUSES`
+- Migráció: 1
+
+#### 1.10.0 (2026-10-23)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Az első céges belépés a fiókot a szolgáltató azonosítójához köti; utána a fiók csak ezzel az azonosítóval lép be.
+- Új kulcs: `USER_SSO_MATCH`, `USER_SSO_EMPLOYEE_ID_CLAIM`, `CLIENT_SSO_MATCH`, `CLIENT_SSO_EMPLOYEE_ID_CLAIM`, `HDID_SSO_REQUIRE_SUBJECT`
+- Migráció: 1
+
+#### 1.9.0 (2026-10-22)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: nem, egy karbantartási ablakban
+- Egy sorba tett osztály változik: a sor a régi image-dzsel kiürül
+- Migráció: 0
+
+#### 1.8.1 (2026-10-22)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Migráció: 0
+
+#### 1.8.0 (2026-10-21)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Migráció: 0
+
+#### 1.7.1 (2026-10-21)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Migráció: 0
+
+#### 1.7.0 (2026-10-21) – hibás kiadás, helyette: 1.7.1
+
+- Leállás: az adatbázis vagy a Valkey újraindul (rövid kiesés); a két alkalmazásgép gördülően frissíthető: igen
+- `OPENHDID_FPM_PM`: a régi gyári érték (dynamic) cseréje, csak pontos egyezésnél
+- `OPENHDID_FPM_MAX_CHILDREN`: a régi gyári érték (8) cseréje, csak pontos egyezésnél
+- `OPENHDID_FPM_START_SERVERS`: a régi gyári érték (2) cseréje, csak pontos egyezésnél
+- `OPENHDID_FPM_MIN_SPARE_SERVERS`: a régi gyári érték (2) cseréje, csak pontos egyezésnél
+- `OPENHDID_FPM_MAX_SPARE_SERVERS`: a régi gyári érték (4) cseréje, csak pontos egyezésnél
+- `OPENHDID_DB_BUFFER_POOL`: a régi gyári érték (512M) cseréje, csak pontos egyezésnél
+- `OPENHDID_DB_MAX_CONNECTIONS`: a régi gyári érték (200) cseréje, csak pontos egyezésnél
+- A(z) mariadb image-e változik: a konténer újra létrejön
+- Előtte: Az első éjjeli karbantartás a 150 napnál régebbi auditbejegyzéseket archívumba viszi; ha az adatbázisban kell maradniuk, a frissítés előtt emelje a panel „Auditnapló az adatbázisban (nap)” beállítását.
+- Éles telepítés használati profil nélkül: a profil adja a memóriaplafonokat és a folyamatszámokat (COMPOSE_FILE); a régi aktív méretkulcsok sorsa a terv env-részében látszik. (döntés a tervben)
+- Új kulcs: `COMPOSE_FILE`
+- Migráció: 2
+
+#### 1.6.0 (2026-10-21)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Előtte: Listát váró ügyféltörzsnél az export kéréstörzsében a "{{ ids }}" helyett [{{ ids }}] kell (a panelen, az ügyféltörzs beállításainál).
+- Utána: A munkatársi kétlépcsős belépés bekapcsolása előtt legalább két módot engedélyezz (alapból ki van kapcsolva).
+- Új kulcs: `CLIENT_LOGIN_REQUIRE_EMD`, `HDID_MFA_PROVIDER_AMR`
+- Migráció: 2
+
+#### 1.5.2 (2026-10-15)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Migráció: 0
+
+#### 1.5.1 (2026-10-14)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Az ADFS-belépés az e-mail-címet elsőként az emailaddress igényből veszi, és az access tokent is nézi.
+- Az ADFS-belépés az e-mail-címet elsőként az emailaddress igényből veszi, és az access tokent is nézi. (döntés a tervben)
+- Új kulcs: `USER_ADFS_EMAIL_CLAIM`, `USER_ADFS_SCOPES`, `USER_ADFS_RESOURCE`, `CLIENT_ADFS_EMAIL_CLAIM`, `CLIENT_ADFS_SCOPES`, `CLIENT_ADFS_RESOURCE`, `HDID_ADFS_DEBUG`
+- Migráció: 0
+
+#### 1.5.0 (2026-10-10)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Migráció: 0
+
+#### 1.4.5 (2026-10-10)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Migráció: 0
+
+#### 1.4.4 (2026-10-10)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Előtte: A konténerek a környezetből kapnak proxyt (HTTP_PROXY): a worker és az ütemező ezt eddig követte, mostantól egyik konténer sem; a kimenő proxyt a HDID_HTTP_PROXY sorba kell írni.
+- Új kulcs: `HDID_HTTP_PROXY`, `HDID_NO_PROXY`
+- Migráció: 0
+
+#### 1.4.3 (2026-10-10)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Az induláskori ellenőrzés szigorúbb: ismeretlen APP_ENV, élesben üres adatbázis-jelszó és a mindenkit megbízhatónak vevő TRUSTED_PROXIES hiba; a frissítés ezt a csere előtt az új image-dzsel ellenőrzi.
+- Előtte: Élesben üres a DB_PASSWORD: az adatbázis-fióknak jelszót kell adni (ALTER USER a migrációs fiókkal), és a .env-be írni; utána indítsa újra a frissítést.
+- Előtte: A külső Valkey jelszó nélkül fut: állítson be jelszót a Valkey-n, és írja a REDIS_PASSWORD sorba; utána indítsa újra a frissítést.
+- A gépen kívül: A mobil háttérrendszer kulcsához aláíró titok kell (különben 401 signature_required): egyeztessen a mobil üzemeltetőjével, a titkot a panelen adja meg.
+- Migráció: 0
+
+#### 1.4.2 (2026-10-09)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Migráció: 0
+
+#### 1.4.1 (2026-10-09)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Migráció: 0
+
+#### 1.4.0 (2026-10-09)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Új kulcs: `SHOW_SC`
+- Migráció: 0
+
+#### 1.3.2 (2026-10-08)
+
+- Leállás: minden szolgáltatás újra létrejön; a két alkalmazásgép gördülően frissíthető: igen
+- Minden szolgáltatás újra létrejön
+- A naplózó-meghajtó local helyett json-file: minden konténer újra létrejön, és a korábbi naplók a docker compose logs kimenetéből eltűnnek.
+- Migráció: 0
+
+#### 1.3.1 (2026-10-08)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Migráció: 0
+
+#### 1.3.0 (2026-10-07)
+
+- Leállás: az adatbázis vagy a Valkey újraindul (rövid kiesés); a két alkalmazásgép gördülően frissíthető: igen
+- Előtte: Az adatbázis-jelszó titokfájlból jön (…_FILE a db.env-ben): a fájlt a mariadb és a migrate szolgáltatásba is csatolni kell a compose.override.yaml-ban.
+- Migráció: 1
+
+#### 1.2.1 (2026-10-06)
+
+- Leállás: az adatbázis vagy a Valkey újraindul (rövid kiesés); a két alkalmazásgép gördülően frissíthető: igen
+- A(z) mariadb image-e változik: a konténer újra létrejön
+- Migráció: 0
+
+#### 1.2.0 (2026-10-06)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: nem, egy karbantartási ablakban
+- Kiléptetés: A céges belépés eddig kéretlenül kiadott, 400 napos „emlékezz rám” sütije érvényét veszti: az érintettek egyszer újra belépnek.
+- Egy sorba tett osztály változik: a sor a régi image-dzsel kiürül
+- A PHP futási korlátja 120 helyett 300 másodperc (a hosszú fájlimport miatt).
+- A belépési hivatkozás 3 nap helyett 12 óráig érvényes; a migráció a régi alapértéket és a tárolt levélsablont is átírja.
+- Új kulcs: `EMD_SYNC_ID_LIST_URL`
+- Megszűnt kulcs: `USER_ENTRA_MOBILE_CLIENT_ID`
+- Migráció: 5
+
+#### 1.1.1 (2026-09-28)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Migráció: 0
+
+#### 1.1.0 (2026-09-27)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: nem, egy karbantartási ablakban
+- Migráció: 1
+
+#### 1.0.1 (2026-09-24)
+
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Migráció: 0
+<!-- /install.sh upgrade doc -->
+
 ## English
+
+### Guided upgrade: ./install.sh upgrade (from 1.17.0 on)
+
+From 1.17.0 on one command upgrades, from any released version to any later one, with every item of
+the releases in between (the per-release list below comes from the release's signed upgrade manifest,
+`upgrade.manifest`). The plan comes first; nothing changes without its approval:
+
+```sh
+cd /opt/openhdid
+./install.sh upgrade --plan-only    # the plan: keys, files, migrations, downtime, sign-out, manual steps
+./install.sh upgrade                # the same plan, carried out after the approval
+```
+
+The run, in order: the release files checked with the keyless signature (Sigstore); the candidate `.env`
+and files in a folder of their own, the own values untouched (an old default is replaced only on a
+byte-exact match); the new image's start check and a real database and Valkey connection with the
+candidate; the plan and the approval; quiescing (maintenance mode where needed, a running directory sync
+awaited); a checked backup (`backup/<stamp>_frissites-<source>-<target>`, kept by the nightly rotation);
+an atomic file swap; the migration; start; check. What can only be done afterwards also goes to
+`.install/upgrade/<run>/teendok.txt`.
+
+Unattended (in a change window, for example): first `--plan-only`, then
+`./install.sh upgrade --answers answers.txt --yes --plan-hash <the plan hash>`. Decisions and
+acknowledgements go to the answers file (`UPGRADE_<ID>=<choice>`, `UPGRADE_ACK_<ID>=yes`, mode 600); the
+plan names the missing ones. With another plan the run stops with exit 3, changing nothing.
+
+An interrupted or unwanted upgrade: `./install.sh upgrade --status` says where it is, `--resume` goes on,
+`--rollback` steps back. After the migration the rollback restores from the backup: data written since
+the backup is lost, and everybody signs out once. The database and Valkey images never go back to older
+ones (an older Valkey cannot read the newer data file).
+
+Network: the release files come from `github.com` and `objects.githubusercontent.com` (over the shell's
+`https_proxy`), the images from `ghcr.io` (over the Docker daemon's proxy), the signature check goes to
+`tuf-repo-cdn.sigstore.dev`, `rekor.sigstore.dev` and `fulcio.sigstore.dev` (over the shell's
+`HTTPS_PROXY`). Exit codes: 0 done, 1 refused (nothing changed), 2 stopped after a change (`--status`),
+3 another plan, 5 a manual step is needed first.
+
+The guided upgrade of two application hosts (10k), the infra host and Kubernetes comes with 1.18.0;
+until then the command writes the steps for the host (`.install/upgrade/utmutato-<source>-<target>.txt`),
+and the manual steps below apply.
+
+#### One-time bootstrap from 1.16.x or older
+
+The old installer does not know `upgrade` yet: download the target's installer to an empty temporary
+folder, check its signature and hash, and run it from there on the installation folder:
+
+```sh
+v=1.17.0
+w=$(mktemp -d) && cd "$w"
+base=https://github.com/adamfhun/openhdid/releases/download/v$v
+curl -fsSL -O "$base/install.sh" -O "$base/SHA256SUMS" -O "$base/SHA256SUMS.sigstore.json"
+chmod 755 "$w" && chmod 644 ./*
+docker run --rm --read-only --tmpfs /tmp -e HOME=/tmp -e HTTPS_PROXY -e NO_PROXY -v "$w:/w:ro" \
+  ghcr.io/sigstore/cosign/cosign:v3.1.6@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769 \
+  verify-blob --bundle /w/SHA256SUMS.sigstore.json \
+  --certificate-identity "https://github.com/adamfhun/openhdid/.github/workflows/release.yml@refs/tags/v$v" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com /w/SHA256SUMS
+grep ' install.sh$' SHA256SUMS | sha256sum -c -        # macOS: shasum -a 256 -c
+bash install.sh upgrade --install-dir /opt/openhdid --version $v
+```
+
+`install.sh` reaches the installation folder with the file swap; the old one stays in
+`.install/upgrade/<run>/before/`. From then on the next upgrade is `./install.sh upgrade`.
+
+### Manual upgrade (fallback)
+
+The steps below are the way without the guided upgrade: on every installation up to 1.16.x, and until
+1.18.0 on two application hosts (10k), the infra host and Kubernetes.
 
 ### 1. Preparation
 
 ```sh
-v=1.16.3
+v=1.17.0
 cd /opt/openhdid
 base=https://github.com/adamfhun/openhdid/releases/download/v$v
 ```
@@ -611,3 +1052,308 @@ kubectl apply -k kubernetes/overlays/20k      # in a clone of the old tag
 - Mail is not sent, the Mail tile is red with "TLS required": the SMTP server offers no STARTTLS (TROUBLESHOOTING.md, chapter 19).
 - A scheduled task (the master data token refresh, for example) has not run since the upgrade: the lock of a scheduler stopped mid-run stayed; `./install.sh fix --only SCHED-01`, by hand `docker compose exec scheduler php artisan schedule:clear-cache` (TROUBLESHOOTING.md, chapter 22).
 - Anything else: `./install.sh check`; for a bug report `./install.sh report` (a masked package on the host, uploaded nowhere).
+
+### Upgrade items by release (from the upgrade manifest)
+
+The guided upgrade carries out or asks for these items; in a manual upgrade the items of the skipped
+releases apply as well. The list is generated (`./install.sh upgrade doc --lang en`); do not edit it by hand.
+
+<!-- install.sh upgrade doc --lang en -->
+#### 1.17.0 (2026-12-07)
+
+- Downtime: the database or Valkey restarts (a short outage); the two application hosts can upgrade one after the other: yes
+- New image commands for the guided upgrade: check-connect (the database and Valkey with the candidate settings) and upgrade-eval (the candidate Compose configuration); during an upgrade the migrate role runs only for the upgrade itself.
+- From 1.17.0 on ./install.sh upgrade leads the upgrade (plan, approval, checked backup, swap, migration, check, rollback); the env_file lines of compose.yaml come from variables, the worker, the sync-worker and the scheduler get a stop grace period.
+- The mariadb image changes: the container is created again
+- The valkey image changes: the container is created again
+- The valkey-sessions image changes: the container is created again
+- Migrations: 0
+
+#### 1.16.3 (2026-12-02)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Migrations: 0
+
+#### 1.16.2 (2026-11-30)
+
+- Downtime: the database or Valkey restarts (a short outage); the two application hosts can upgrade one after the other: yes
+- The mariadb image changes: the container is created again
+- The valkey image changes: the container is created again
+- The valkey-sessions image changes: the container is created again
+- Migrations: 0
+
+#### 1.16.1 (2026-11-23)
+
+- Downtime: the database or Valkey restarts (a short outage); the two application hosts can upgrade one after the other: yes
+- The mariadb image changes: the container is created again
+- The valkey image changes: the container is created again
+- The valkey-sessions image changes: the container is created again
+- Valkey 9.2 writes its data file in a new format that older Valkey cannot read: a rollback does not restore the Valkey image.
+- Migrations: 0
+
+#### 1.16.0 (2026-11-19)
+
+- Downtime: the database or Valkey restarts (a short outage); the two application hosts can upgrade one after the other: no, in one maintenance window
+- The valkey image changes: the container is created again
+- The valkey-sessions image changes: the container is created again
+- After: Agents no longer see the PIN in the PIN dialog; if they tell it in person, turn on showing the PIN in the settings. With "Unique PINs" the shortest PIN is at least 6.
+- New key: `HDID_ERROR_MAIL_TO`, `HDID_ERROR_MAIL_STATUSES`
+- Migrations: 2
+
+#### 1.15.5 (2026-11-18)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: no, in one maintenance window
+- An empty SESSION_SECURE_COOKIE, SESSION_HTTP_ONLY, HDID_CSP_ENABLED, HDID_SSO_REQUIRE_SUBJECT or CLIENT_LOGIN_REQUIRE_EMD line now means the protection is on; only an explicit false turns it off.
+- Before: With SESSION_HTTP_ONLY=false in production the container does not start: remove the line (or set it to true).
+- Migrations: 4
+
+#### 1.15.4 (2026-11-12)
+
+- Downtime: the database or Valkey restarts (a short outage); the two application hosts can upgrade one after the other: yes
+- The mariadb image changes: the container is created again
+- Migrations: 0
+
+#### 1.15.3 (2026-11-09)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Migrations: 0
+
+#### 1.15.2 (2026-11-04)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Migrations: 0
+
+#### 1.15.1 (2026-11-03) – a tag without a release, not a target
+
+- Downtime: the database or Valkey restarts (a short outage); the two application hosts can upgrade one after the other: no, in one maintenance window
+- Sign-out: Sessions, the second step and the "remember me" cookie are bound to the installation: everyone signs out once, and the rate counters start from zero.
+- The mariadb image changes: the container is created again
+- The valkey image changes: the container is created again
+- The valkey-sessions image changes: the container is created again
+- Sign-out and restore delete only the installation's prefixed keys from Valkey (SCAN, UNLINK or DEL), without FLUSHDB: queued jobs survive.
+- Before: The external Valkey's application user needs SCAN and UNLINK (or DEL); FLUSHDB is no longer needed.
+- Before: With EWS_VERIFY_TLS=false in production the container does not start: put the internal CA in the ca folder and remove the line (or set it to true).
+- An empty EWS_VERIFY_TLS line now means the certificate check is on; only an explicit false turns it off.
+- After: Review a customised sign-in mail template: the link stays in the body, it may not be in the subject.
+- Migrations: 5
+
+#### 1.15.0 (2026-10-26)
+
+- Downtime: the scheduler stops during the upgrade; the two application hosts can upgrade one after the other: yes
+- The scheduler's old locks are cleared while it is stopped
+- Scheduled task locks follow the run time; the upgrade clears the old 24-hour lock while the scheduler is stopped.
+- Sessions, cache and queue still use the database: switch now (downtime, one-time sign-out) or later with fix --only ENV-07.
+- Sessions, cache and queue still use the database: switch now (downtime, one-time sign-out) or later with fix --only ENV-07. (a decision in the plan)
+- After: The earlier valkey-cli examples were wrong (the password from the host shell, as an argument): use REDISCLI_AUTH from the web container (TROUBLESHOOTING.md).
+- Migrations: 0
+
+#### 1.14.1 (2026-10-26)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Migrations: 0
+
+#### 1.14.0 (2026-10-26)
+
+- Downtime: the database or Valkey restarts (a short outage); the two application hosts can upgrade one after the other: no, in one maintenance window
+- Sign-out: Sessions move to the separate session Valkey: everyone signs out once.
+- New service: valkey-sessions
+- Every service is created again
+- `OPENHDID_NGINX_WORKERS`: the old default (auto) replaced, on an exact match only
+- nginx gets a request limit (20/s, burst 100, 16 concurrent connections) and a host-name filter (APP_URL, OPENHDID_EXTRA_HOSTS); every service has a memory limit.
+- STARTTLS is required on SMTP: if the mail server does not offer it, mail does not go out.
+- STARTTLS is required on SMTP: if the mail server does not offer it, mail does not go out. (a decision in the plan)
+- The request limit counts per source address: if every request comes from one address (rootless Docker, a load balancer without TRUSTED_PROXIES), pass the real client address (TRUSTED_PROXIES) or exempt it (HDID_RATE_LIMIT_EXEMPT_NETWORKS).
+- Without TLS (behind a load balancer) a request with an unknown host name is refused; the load balancer's monitoring address belongs in OPENHDID_MONITORING_ALLOW.
+- Before: The main Valkey's new limit is 256 MB (noeviction): if it uses more now, queued jobs stop; raise OPENHDID_VALKEY_MAXMEMORY.
+- Before: With an external Valkey, sessions need a second instance with the allkeys-lru policy (REDIS_SESSION_*), and noeviction on the main one.
+- Before: The database holds demo data: in production the migration stops with code 64; start again with an empty database (TROUBLESHOOTING.md, BIZ-03).
+- After: Review the roles in the audit log (role.updated, role.created), and run hdid:make-admin if needed.
+- Outside the host: Add the load balancer's monitoring address to OPENHDID_MONITORING_ALLOW, otherwise /health answers it with 403.
+- New key: `OPENHDID_NGINX_RATE_LIMIT`, `OPENHDID_NGINX_RATE_BURST`, `OPENHDID_NGINX_CONN_LIMIT`, `OPENHDID_NGINX_CLIENT_TIMEOUT`, `HDID_RATE_LIMIT_EXEMPT_NETWORKS`, `REDIS_SESSION_HOST`, `REDIS_SESSION_PORT`, `REDIS_SESSION_PASSWORD`, `REDIS_SESSION_USERNAME`, `REDIS_SESSION_DB`, `HDID_PRIORITY_QUEUE`, `MAIL_REQUIRE_TLS`
+- Migrations: 2
+
+#### 1.13.1 (2026-10-24)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Migrations: 0
+
+#### 1.13.0 (2026-10-24) – a tag without a release, not a target
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Migrations: 0
+
+#### 1.12.0 (2026-10-23)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- New key: `CLIENT_ENTRA_TENANTS`
+- Migrations: 0
+
+#### 1.11.1 (2026-10-23)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Migrations: 0
+
+#### 1.11.0 (2026-10-23) – a tag without a release, not a target
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- After: Check the delivery-report action and status words on your own Ozeki gateway (OZEKI_STATUS_ACTION, OZEKI_DELIVERED_STATUSES).
+- New key: `SMS_DELIVERY_CHECKS`, `OZEKI_STATUS_ACTION`, `OZEKI_DELIVERED_STATUSES`, `OZEKI_UNDELIVERED_STATUSES`
+- Migrations: 1
+
+#### 1.10.0 (2026-10-23)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- The first company sign-in binds the account to the provider's identifier; from then on the account signs in only with that identifier.
+- New key: `USER_SSO_MATCH`, `USER_SSO_EMPLOYEE_ID_CLAIM`, `CLIENT_SSO_MATCH`, `CLIENT_SSO_EMPLOYEE_ID_CLAIM`, `HDID_SSO_REQUIRE_SUBJECT`
+- Migrations: 1
+
+#### 1.9.0 (2026-10-22)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: no, in one maintenance window
+- A queued class changes: the queue is drained with the old image
+- Migrations: 0
+
+#### 1.8.1 (2026-10-22)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Migrations: 0
+
+#### 1.8.0 (2026-10-21)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Migrations: 0
+
+#### 1.7.1 (2026-10-21)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Migrations: 0
+
+#### 1.7.0 (2026-10-21) – a faulty release, instead: 1.7.1
+
+- Downtime: the database or Valkey restarts (a short outage); the two application hosts can upgrade one after the other: yes
+- `OPENHDID_FPM_PM`: the old default (dynamic) replaced, on an exact match only
+- `OPENHDID_FPM_MAX_CHILDREN`: the old default (8) replaced, on an exact match only
+- `OPENHDID_FPM_START_SERVERS`: the old default (2) replaced, on an exact match only
+- `OPENHDID_FPM_MIN_SPARE_SERVERS`: the old default (2) replaced, on an exact match only
+- `OPENHDID_FPM_MAX_SPARE_SERVERS`: the old default (4) replaced, on an exact match only
+- `OPENHDID_DB_BUFFER_POOL`: the old default (512M) replaced, on an exact match only
+- `OPENHDID_DB_MAX_CONNECTIONS`: the old default (200) replaced, on an exact match only
+- The mariadb image changes: the container is created again
+- Before: The first nightly maintenance moves audit entries older than 150 days to the archive; if they must stay in the database, raise the panel's "Audit log in the database (days)" setting before the upgrade.
+- A production installation without a sizing profile: the profile sets the memory limits and process counts (COMPOSE_FILE); what happens to the old active sizing keys is in the env part of the plan. (a decision in the plan)
+- New key: `COMPOSE_FILE`
+- Migrations: 2
+
+#### 1.6.0 (2026-10-21)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Before: For a directory that expects a list, the export request body needs [{{ ids }}] instead of "{{ ids }}" (in the panel, in the directory settings).
+- After: Before turning on staff two-step sign-in, allow at least two methods (it is off by default).
+- New key: `CLIENT_LOGIN_REQUIRE_EMD`, `HDID_MFA_PROVIDER_AMR`
+- Migrations: 2
+
+#### 1.5.2 (2026-10-15)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Migrations: 0
+
+#### 1.5.1 (2026-10-14)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- ADFS sign-in takes the e-mail address from the emailaddress claim first, and reads the access token too.
+- ADFS sign-in takes the e-mail address from the emailaddress claim first, and reads the access token too. (a decision in the plan)
+- New key: `USER_ADFS_EMAIL_CLAIM`, `USER_ADFS_SCOPES`, `USER_ADFS_RESOURCE`, `CLIENT_ADFS_EMAIL_CLAIM`, `CLIENT_ADFS_SCOPES`, `CLIENT_ADFS_RESOURCE`, `HDID_ADFS_DEBUG`
+- Migrations: 0
+
+#### 1.5.0 (2026-10-10)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Migrations: 0
+
+#### 1.4.5 (2026-10-10)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Migrations: 0
+
+#### 1.4.4 (2026-10-10)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Before: The containers get a proxy from the environment (HTTP_PROXY): the worker and the scheduler used to follow it, from now on no container does; write the outbound proxy to HDID_HTTP_PROXY.
+- New key: `HDID_HTTP_PROXY`, `HDID_NO_PROXY`
+- Migrations: 0
+
+#### 1.4.3 (2026-10-10)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- The start-up check is stricter: an unknown APP_ENV, an empty database password in production and a TRUSTED_PROXIES that trusts everyone are errors; the upgrade checks this with the new image before the swap.
+- Before: DB_PASSWORD is empty in production: give the database account a password (ALTER USER with the migration account) and write it to .env, then run the upgrade again.
+- Before: The external Valkey runs without a password: set one on the Valkey and write it to REDIS_PASSWORD, then run the upgrade again.
+- Outside the host: The mobile backend's key needs a signing secret (otherwise 401 signature_required): agree with the mobile operator and set the secret in the panel.
+- Migrations: 0
+
+#### 1.4.2 (2026-10-09)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Migrations: 0
+
+#### 1.4.1 (2026-10-09)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Migrations: 0
+
+#### 1.4.0 (2026-10-09)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- New key: `SHOW_SC`
+- Migrations: 0
+
+#### 1.3.2 (2026-10-08)
+
+- Downtime: every service is created again; the two application hosts can upgrade one after the other: yes
+- Every service is created again
+- The logging driver is json-file instead of local: every container is recreated, and the earlier logs disappear from docker compose logs.
+- Migrations: 0
+
+#### 1.3.1 (2026-10-08)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Migrations: 0
+
+#### 1.3.0 (2026-10-07)
+
+- Downtime: the database or Valkey restarts (a short outage); the two application hosts can upgrade one after the other: yes
+- Before: The database password comes from a secret file (…_FILE in db.env): mount the file into the mariadb and the migrate service as well, in compose.override.yaml.
+- Migrations: 1
+
+#### 1.2.1 (2026-10-06)
+
+- Downtime: the database or Valkey restarts (a short outage); the two application hosts can upgrade one after the other: yes
+- The mariadb image changes: the container is created again
+- Migrations: 0
+
+#### 1.2.0 (2026-10-06)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: no, in one maintenance window
+- Sign-out: The 400-day "remember me" cookie that company sign-in issued unasked stops working: those users sign in once more.
+- A queued class changes: the queue is drained with the old image
+- The PHP execution limit is 300 seconds instead of 120 (for long file imports).
+- The sign-in link is valid for 12 hours instead of 3 days; the migration also rewrites the old default and the stored mail template.
+- New key: `EMD_SYNC_ID_LIST_URL`
+- Removed key: `USER_ENTRA_MOBILE_CLIENT_ID`
+- Migrations: 5
+
+#### 1.1.1 (2026-09-28)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Migrations: 0
+
+#### 1.1.0 (2026-09-27)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: no, in one maintenance window
+- Migrations: 1
+
+#### 1.0.1 (2026-09-24)
+
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Migrations: 0
+<!-- /install.sh upgrade doc -->

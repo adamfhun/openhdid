@@ -205,7 +205,26 @@ jobs:
           cp profiles/10k/single.yaml "$assets/profile-10k-single.yaml"
           cp profiles/10k/infra.yaml "$assets/profile-10k-infra.yaml"
           cp "$RUNNER_TEMP/openhdid-$VERSION.spdx.json" "$assets/"
+          # The guided upgrade (install.sh upgrade): every release's upgrade items, the Kubernetes
+          # manifests as one archive (no unchecked git clone), and release.txt, which binds the tag
+          # to the image digests (the installer compares the pulled image with it).
+          cp upgrade.manifest "$assets/"
+          tar cf - kubernetes | gzip -n -c > "$assets/kubernetes.tar.gz"
+          {
+            printf 'version=%s\nimage=%s\nindex_digest=%s\ncommit=%s\ndate=%s\n' "$VERSION" "$IMAGE" "$DIGEST" "$GITHUB_SHA" "$(date -u +%Y-%m-%d)"
+            docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" \
+              | jq -r '.manifests[] | select(.platform.os == "linux" and (.platform.architecture == "amd64" or .platform.architecture == "arm64")) | "\(.platform.architecture) \(.digest)"' \
+              | while read -r arch manifest; do
+                  size=$(docker buildx imagetools inspect --raw "$IMAGE@$manifest" | jq '[.layers[].size] | add / 1048576 | ceil')
+                  printf 'manifest_digest.%s=%s\nimage_size_mb.%s=%s\n' "$arch" "$manifest" "$arch" "$size"
+                done
+          } > "$assets/release.txt"
+          grep -q '^manifest_digest.amd64=sha256:' "$assets/release.txt"
+          grep -q '^manifest_digest.arm64=sha256:' "$assets/release.txt"
           (cd "$assets" && sha256sum -- * > SHA256SUMS)
+          # Keyless signature of the checksum list (this workflow's OIDC identity of this tag); the
+          # bundle itself is outside the list. install.sh upgrade checks it with a pinned cosign image.
+          cosign sign-blob --yes --bundle "$assets/SHA256SUMS.sigstore.json" "$assets/SHA256SUMS"
           awk -v v="$VERSION" '$0 ~ "^## \\[" v "\\]" {found=1; next} found && /^## \[/ {exit} found' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
           printf '\nImage: %s:%s (digest %s)\n' "$IMAGE" "$VERSION" "$DIGEST" >> "$RUNNER_TEMP/notes.md"
           prerelease=""

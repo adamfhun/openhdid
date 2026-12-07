@@ -12,19 +12,28 @@
 #   ./backup.sh restore <név>        visszaállítás egy adott mentésből
 #   ./backup.sh signout              mindenki kiléptetése (megerősítést kér, rövid leállással),
 #                                    például egy külső adatbázis visszaállítása után
+#   ./backup.sh verify <név>         egy mentés ellenőrzése (ellenőrzőösszegek, tömörítés, a dump vége)
 #
 # Kapcsolók:
 #   --keep N                  mentés után a legutóbbi N mentés marad (alapból 14; 0 = mind marad)
 #   --quiet                   csak a hibák (ütemezett futtatáshoz)
 #   --yes                     visszaállítás és kiléptetés megerősítés nélkül
 #   --no-safety-backup        visszaállítás előtt nem készül biztonsági mentés a jelenlegi állapotról
+#   --dir MAPPA               egy másik telepítés mappájában dolgozik (abszolút út; a frissítő hívja)
+#   --label frissites-X-Y     mentés: a név végére kerül; a forgatás (--keep) ezt a mentést nem törli
+#   --data-only               visszaállítás: csak az adatbázis és a storage kötet, a mostani beállításokkal;
+#                             utána mindenki kiléptetve, és semmi nem indul el (a frissítés visszalépése hívja)
+#
+# Frissítés közben (./install.sh upgrade, .install/upgrade/current) a szkript csak a frissítő
+# hívására fut: az ütemezett --quiet mentés kihagyja a futást (egy sor a backup/kihagyva.log-ba),
+# a kézi hívás megáll, és a frissítés állapotára mutat.
 #
 # Egy mentés tartalma (a mappa 700-as, a fájlok 600-as jogúak):
 #   database.sql.gz   a beépített MariaDB adatbázisa, konzisztens pillanatképként
 #   storage.tar.gz    a storage kötet (arculati képek, feltöltések)
 #   config.tar.gz     .env, db.env, compose.yaml, compose.override.yaml, a használati profil
-#                     fájljai (profiles/*/*.yaml) és a ca mappa – benne az APP_KEY és
-#                     minden jelszó: ezt a fájlt védje a legjobban
+#                     fájljai (profiles/*/*.yaml), a .env COMPOSE_FILE sorának saját Compose-fájljai
+#                     és a ca mappa – benne az APP_KEY és minden jelszó: ezt a fájlt védje a legjobban
 #   tls.tar.gz        a tanúsítvány és a kulcs (a tls mappa)
 #   info.txt          időpont, OpenHDID-verzió, image, adatbázis
 #   SHA256SUMS        ellenőrzőösszegek; visszaállítás előtt ellenőrizve. A sérülést mutatják ki,
@@ -72,7 +81,7 @@ SELF="$DIR/$(basename -- "$0")"
 cd "$DIR"
 # The installation's own .env decides the project, its files and profiles: variables exported
 # in the operator's shell would point every command below at another project or drop the db profile.
-unset COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES
+unset COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES OPENHDID_ENV_FILE OPENHDID_DB_ENV_FILE
 BACKUPS="$DIR/backup"
 STAMP_PATTERN='^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$'
 SAFETY_SUFFIX=_visszaallitas-elott
@@ -86,6 +95,8 @@ YES=0
 SAFETY=1
 COMMAND=backup
 NAME=""
+LABEL=""
+DATA_ONLY=0
 
 say() { [[ $QUIET == 1 ]] || printf '%s\n' "$*"; }
 step() { [[ $QUIET == 1 ]] || printf '\n\033[1m==> %s\033[0m\n' "$*"; }
@@ -96,16 +107,26 @@ die() {
 
 while [[ $# -gt 0 ]]; do
     case $1 in
-        list | restore | signout) COMMAND=$1; shift ;;
+        list | restore | signout | verify) COMMAND=$1; shift ;;
         --keep) [[ ${2:-} =~ ^[0-9]+$ ]] || die "A --keep után szám kell."; KEEP=$2; shift 2 ;;
         --quiet) QUIET=1; shift ;;
         --yes) YES=1; shift ;;
         --no-safety-backup) SAFETY=0; shift ;;
+        --dir)
+            [[ ${2:-} == /* && -f ${2:-}/compose.yaml && -f ${2:-}/.env ]] || die "A --dir után egy telepítés abszolút útja kell (compose.yaml és .env van benne)."
+            DIR=$(cd -- "$2" && pwd -P)
+            cd "$DIR"
+            BACKUPS="$DIR/backup"
+            shift 2 ;;
+        --label) [[ ${2:-} =~ ^frissites-[0-9]+\.[0-9]+\.[0-9]+-[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "A --label alakja: frissites-<forrás>-<cél> (például frissites-1.16.2-1.17.0)."; LABEL=$2; shift 2 ;;
+        --data-only) DATA_ONLY=1; shift ;;
         -h | --help) awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$SELF"; exit 0 ;;
         -*) die "Ismeretlen kapcsoló: $1 (súgó: ./backup.sh --help)" ;;
-        *) [[ $COMMAND == restore && -z $NAME ]] || die "Ismeretlen paraméter: $1"; NAME=$1; shift ;;
+        *) [[ ( $COMMAND == restore || $COMMAND == verify ) && -z $NAME ]] || die "Ismeretlen paraméter: $1"; NAME=$1; shift ;;
     esac
 done
+[[ $DATA_ONLY == 0 || $COMMAND == restore ]] || die "A --data-only csak visszaállításhoz (restore) adható."
+[[ -z $LABEL || $COMMAND == backup ]] || die "A --label csak mentéshez adható."
 
 command -v docker >/dev/null || die "Nincs docker parancs."
 docker compose version >/dev/null 2>&1 || die "A docker compose nem érhető el (Docker Compose 2.24+ kell)."
@@ -163,6 +184,7 @@ app_image() {
 # nightly backup. A lock without a process id is lifted only after a minute: it may belong to a
 # run that has just created it, or to an older version of this script.
 lock() {
+    upgrade_guard
     mkdir -p "$BACKUPS"
     chmod 700 "$BACKUPS"
     if ! mkdir "$BACKUPS/.lock" 2>/dev/null; then
@@ -180,6 +202,22 @@ lock() {
     fi
     echo $$ > "$BACKUPS/.lock/pid"
     trap 'rm -rf "$BACKUPS/.lock" "$BACKUPS"/.tmp-*' EXIT
+}
+
+# A guided upgrade in progress (install.sh upgrade) owns the installation until it ends: only its
+# own calls run (OPENHDID_UPGRADE_CALLER names its run). The nightly --quiet backup leaves a line in
+# backup/kihagyva.log and ends without an error (cron would mail one); any other call stops.
+upgrade_guard() {
+    local current="$DIR/.install/upgrade/current" run
+    [[ -f $current ]] || return 0
+    run=$(sed -n 's/^run=//p' "$current" 2>/dev/null || true)
+    [[ -n $run && ${OPENHDID_UPGRADE_CALLER:-} == "$run" ]] && return 0
+    if [[ $QUIET == 1 && $COMMAND == backup ]]; then
+        mkdir -p "$BACKUPS" && chmod 700 "$BACKUPS"
+        printf '%s frissítés folyamatban (%s): az ütemezett mentés kimaradt\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${run:-?}" >> "$BACKUPS/kihagyva.log"
+        exit 0
+    fi
+    die "Frissítés folyamatban (${run:-?}); a mentés és a visszaállítás addig nem fut. Állapot: ./install.sh upgrade --status"
 }
 
 # A one-off container of the web service. Compose reports creating it on stderr, which a
@@ -209,6 +247,11 @@ config_archive() {
     for profile in profiles/*/*.yaml; do
         [[ -f $profile ]] && files+=("$profile")
     done
+    # The operator's own Compose files of COMPOSE_FILE (an NFS volume, a replica): a YAML file in
+    # this folder or one level below it, the names check_config_archive takes back.
+    for file in $(own_compose_files); do
+        [[ " ${files[*]} " == *" $file "* ]] || files+=("$file")
+    done
     [[ -d ca ]] && files+=(ca)
     mkdir "$stage" || return 1
     for file in "${files[@]}"; do
@@ -218,6 +261,25 @@ config_archive() {
     [[ $status == 0 ]] && { (cd "$stage" && tar cf - "${files[@]}") | gzip -c || status=1; }
     rm -rf "${stage:?}"
     return "$status"
+}
+
+# The relative paths of COMPOSE_FILE in .env that are not the release's own files.
+own_compose_files() {
+    local line value item
+    value=""
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ $line == COMPOSE_FILE=* ]] && value=${line#COMPOSE_FILE=}
+    done < .env
+    value=${value//\"/}
+    value=${value//\'/}
+    local IFS=:
+    for item in $value; do
+        case $item in
+            compose.yaml | compose.override.yaml | profiles/*) continue ;;
+        esac
+        [[ $item =~ ^([A-Za-z0-9_-]+/)?[A-Za-z0-9_.-]+\.ya?ml$ && -f $item ]] && printf '%s\n' "$item"
+    done
+    return 0
 }
 
 # The TLS key belongs to the container user (uid 82, or its namespace id under rootless
@@ -368,7 +430,7 @@ check_config_archive() {
     local archive=$1 names entries unexpected
     names=$(tar tzf "$archive") || die "A beállítások mentése nem olvasható."
     entries=$(tar tvzf "$archive") || die "A beállítások mentése nem olvasható."
-    unexpected=$(grep -vxE '(\./)?(\.env|db\.env|compose\.yaml|compose\.override\.yaml|profiles/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.yaml|ca(/[^/]+)*/?)' <<<"$names" || true)
+    unexpected=$(grep -vxE '(\./)?(\.env|db\.env|([A-Za-z0-9_-]+/)?[A-Za-z0-9_][A-Za-z0-9_.-]*\.ya?ml|profiles/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.yaml|ca(/[^/]+)*/?)' <<<"$names" || true)
     [[ -z $unexpected ]] || die "A beállítások mentésében nem várt fájl van ($(tr '\n' ' ' <<<"$unexpected")); ezt a mentést nem ez a szkript készítette, vagy módosították. Nem állítom vissza."
     unexpected=$(grep -vE '^[-d]' <<<"$entries" || true)
     [[ -z $unexpected ]] || die "A beállítások mentésében hivatkozás vagy különleges fájl van; ezt a mentést nem állítom vissza."
@@ -414,9 +476,19 @@ restore_backup() {
     stage=$(mktemp -d "$BACKUPS/.tmp-restore.XXXXXX") || die "Nem hozható létre ideiglenes mappa a $BACKUPS alatt."
     (cd "$stage" && umask 022 && tar xzf "$source/config.tar.gz") || die "A beállítások mentése nem bontható ki."
     if [[ $db_state == included ]]; then
-        services=$(cd "$stage" && docker compose config --services 2>/dev/null) \
-            || die "A mentett beállításokból a compose nem olvasható (docker compose config)."
-        grep -qx mariadb <<<"$services" || die "A mentés a beépített adatbázist tartalmazza, de a mentett .env-ben nincs db profil."
+        # The data-only restore loads the dump with the present configuration (the upgrade's rollback
+        # keeps the newer database image), the full one with the saved one.
+        if [[ $DATA_ONLY == 1 ]]; then
+            services=$(docker compose config --services 2>/dev/null) || die "A compose nem olvasható (docker compose config)."
+        else
+            services=$(cd "$stage" && docker compose config --services 2>/dev/null) \
+                || die "A mentett beállításokból a compose nem olvasható (docker compose config)."
+        fi
+        grep -qx mariadb <<<"$services" || die "A mentés a beépített adatbázist tartalmazza, de a .env-ben nincs db profil."
+    fi
+    if [[ $DATA_ONLY == 1 ]]; then
+        restore_data_only "$source" "$version" "$db_state"
+        return
     fi
     mkdir -p tls
     # shellcheck disable=SC2012 # the owner's name of one known folder, for the message only
@@ -478,6 +550,33 @@ restore_backup() {
     rm -rf "$tls_old"
     say "    tls mappa visszaállítva (a tulajdonos a konténer felhasználója)"
 
+    restore_database "$source" "$db_state"
+    restore_storage "$source"
+
+    step "Kiléptetés"
+    # Before anything starts: a session or token of the backup time must not serve one request.
+    sign_out_everyone "az alkalmazás addig leállítva marad, utána: docker compose up -d"
+    if [[ $db_state != included ]]; then
+        say "    külső adatbázis: ha a visszaállítása csak ezután történik, utána futtassa: ./backup.sh signout"
+    fi
+
+    step "Indítás"
+    docker compose up -d --wait --wait-timeout 300 >/dev/null 2>&1 \
+        || die "A szolgáltatások nem indultak el egészségesen; az ok: docker compose ps, docker compose logs"
+    say "    a szolgáltatások futnak"
+    if [[ $QUIET == 1 ]]; then
+        docker compose exec -T web php artisan hdid:health </dev/null >/dev/null 2>&1 || true
+    elif ! docker compose exec -T web php artisan hdid:health </dev/null; then
+        say "    a rendszerállapot figyelmeztet; részletek a Rendszerállapot oldalon"
+    fi
+    say ""
+    say "Kész. Ellenőrizze a belépést és egy ügyfél adatlapját (a válaszok száma és egy kérdés-válasz próba"
+    say "bizonyítja, hogy a titkosított adatok az APP_KEY-jel olvashatók)."
+}
+
+# The dump of a backup in place of the present database (the bundled one).
+restore_database() {
+    local source=$1 db_state=$2
     if [[ $db_state == included ]]; then
         step "Adatbázis"
         docker compose up -d --wait --wait-timeout 300 mariadb >/dev/null 2>&1 || die "A mariadb nem indult el (docker compose logs mariadb)."
@@ -504,7 +603,11 @@ restore_backup() {
     else
         say "    külső adatbázis: állítsa vissza a mentéssel egyidejű állapotra az adatbázis üzemeltetőjével"
     fi
+}
 
+# The storage volume of a backup in place of the present one.
+restore_storage() {
+    local source=$1
     step "Storage kötet"
     # File sessions and the file cache go too, for the same reason as the tables above.
     # shellcheck disable=SC2016 # expanded by the container's shell, not here
@@ -513,26 +616,59 @@ restore_backup() {
             if [ -d "$d" ]; then find "$d" -mindepth 1 -type f ! -name .gitignore -delete; fi
         done' < "$source/storage.tar.gz" || die "A storage kötet visszaállítása nem sikerült."
     say "    storage kötet visszaállítva"
+}
 
+# A backup checked without restoring it: the sums, every compressed file, and the dump's last line.
+verify_backup() {
+    local source f db_state
+    [[ -n $NAME ]] || die "Melyik mentést? ./backup.sh verify <név> (lista: ./backup.sh list)"
+    NAME=${NAME%/}
+    NAME=${NAME#backup/}
+    source="$BACKUPS/$NAME"
+    [[ -d $source ]] || die "Nincs ilyen mentés: backup/$NAME (lista: ./backup.sh list)"
+    for f in config.tar.gz tls.tar.gz storage.tar.gz info.txt SHA256SUMS; do
+        [[ -f $source/$f ]] || die "Hiányos mentés, nincs benne: $f"
+    done
+    (cd "$source" && checksum -c SHA256SUMS >/dev/null 2>&1) || die "A mentés ellenőrzőösszege nem egyezik: backup/$NAME sérült."
+    for f in "$source"/*.gz; do
+        gzip -t "$f" 2>/dev/null || die "Sérült tömörítés a mentésben: $(basename "$f")"
+    done
+    db_state=$(sed -n 's/^database=//p' "$source/info.txt")
+    if [[ $db_state == included ]]; then
+        [[ -f $source/database.sql.gz ]] || die "Hiányos mentés, nincs benne: database.sql.gz"
+        [[ $(gzip -dc "$source/database.sql.gz" | tail -n 1) == *'Dump completed'* ]] || die "Az adatbázis mentése hiányos (nincs a dump zárósora)."
+    fi
+    check_config_archive "$source/config.tar.gz"
+    say "rendben: backup/$NAME (ellenőrzőösszegek, tömörítés, adatbázis: ${db_state:-?})"
+}
+
+# The guided upgrade's rollback (install.sh upgrade --rollback): the database and the storage volume of
+# the upgrade's backup come back under the present configuration, which the upgrade then replaces with
+# the one from before it. Everybody signs out with the present (newer) image over the restored older
+# schema (--schema-tolerant); nothing starts: the upgrade starts the old release itself.
+restore_data_only() {
+    local source=$1 version=$2 db_state=$3
+    SIGN_OUT_COMMAND=(artisan hdid:sign-out-all --force --reason=upgrade_rollback --schema-tolerant)
+    step "Adatok visszaállítása: backup/$NAME"
+    say "    készült: $(sed -n 's/^created=//p' "$source/info.txt"), OpenHDID $version"
+    say "    az adatbázis és a storage kötet a mentés állapotára áll vissza; a beállítások maradnak (a frissítés"
+    say "    visszalépése cseréli őket). A mentés óta keletkezett adatok elvesznek, és mindenkinek újra be kell lépnie."
+    confirm
+    if [[ $SAFETY == 1 ]]; then
+        if ! (QUIET=1 create_backup "$SAFETY_SUFFIX"); then
+            die "A visszaállítás előtti biztonsági mentés nem sikerült, semmi nem változott."
+        fi
+        say "    biztonsági mentés a jelenlegi állapotról: backup/ (…${SAFETY_SUFFIX})"
+        [[ $KEEP == 0 ]] || prune_matching "$SAFETY_PATTERN" "$SAFETY_KEEP"
+    fi
+    step "Alkalmazás leállítása"
+    docker compose stop "${APP_SERVICES[@]}" >/dev/null 2>&1 \
+        || die "Az alkalmazás nem állt le (docker compose ps); a visszaállítás nem kezdődött el."
+    restore_database "$source" "$db_state"
+    restore_storage "$source"
     step "Kiléptetés"
-    # Before anything starts: a session or token of the backup time must not serve one request.
-    sign_out_everyone "az alkalmazás addig leállítva marad, utána: docker compose up -d"
-    if [[ $db_state != included ]]; then
-        say "    külső adatbázis: ha a visszaállítása csak ezután történik, utána futtassa: ./backup.sh signout"
-    fi
-
-    step "Indítás"
-    docker compose up -d --wait --wait-timeout 300 >/dev/null 2>&1 \
-        || die "A szolgáltatások nem indultak el egészségesen; az ok: docker compose ps, docker compose logs"
-    say "    a szolgáltatások futnak"
-    if [[ $QUIET == 1 ]]; then
-        docker compose exec -T web php artisan hdid:health </dev/null >/dev/null 2>&1 || true
-    elif ! docker compose exec -T web php artisan hdid:health </dev/null; then
-        say "    a rendszerállapot figyelmeztet; részletek a Rendszerállapot oldalon"
-    fi
-    say ""
-    say "Kész. Ellenőrizze a belépést és egy ügyfél adatlapját (a válaszok száma és egy kérdés-válasz próba"
-    say "bizonyítja, hogy a titkosított adatok az APP_KEY-jel olvashatók)."
+    sign_out_everyone "az alkalmazás leállítva marad; utána: ./install.sh upgrade --rollback"
+    say "    kész: az adatok visszaállítva, az alkalmazás leállítva (a frissítés visszalépése indítja a régi verziót)"
 }
 
 # The application stops for the sign-out, as for a restore: emptying the cache while it runs
@@ -556,7 +692,8 @@ sign_out_command() {
 
 case $COMMAND in
     list) list_backups ;;
-    backup) lock; create_backup; prune ;;
+    verify) verify_backup ;;
+    backup) lock; create_backup "${LABEL:+_$LABEL}"; prune ;;
     restore) lock; restore_backup ;;
     signout) lock; sign_out_command ;;
 esac

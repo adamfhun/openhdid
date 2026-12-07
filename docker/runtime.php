@@ -1,10 +1,12 @@
 <?php
 
 use App\System\DemoData;
+use App\System\RedisKeySweep;
 use Database\Seeders\DemoSeeder;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Redis;
 
 /*
  * OpenHDID container runtime helper, called by /usr/local/bin/openhdid.
@@ -17,8 +19,12 @@ use Illuminate\Support\Facades\DB;
  *                      in production it stops while the database holds demo data
  *   healthcheck [live] image HEALTHCHECK: the web role answers /up on the internal port (PHP-FPM);
  *                      "live" asks nginx alone, for a liveness probe that a busy pool does not fail
+ *   check-connect      connects with this environment: the database, every Valkey the stores use
+ *                      (AUTH, PING, and SCAN with UNLINK or DEL on a probe key of its own)
+ *   upgrade-eval <id>… checks the candidate Compose configuration of a guided upgrade (JSON on
+ *                      the standard input: {"merged": …, "official": …})
  *
- * Plain PHP with the openssl extension; only wait-db and demo-data boot Laravel.
+ * Plain PHP with the openssl extension; only wait-db, demo-data and check-connect boot Laravel.
  */
 
 const RUNTIME = '/tmp/openhdid';
@@ -181,6 +187,14 @@ function check_env(string $role): void
         stop_on(['APP_ENV must be one of '.implode(', ', $knownEnvironments)." (got {$environment}); any other value would switch the production safeguards off."]);
     }
     $production = $environment === 'production';
+
+    // A guided upgrade (install.sh upgrade) between its file swap and its migration: a manual
+    // "docker compose up" must not migrate without the plan and the backup, and the services that
+    // wait for the migrate role do not start either.
+    $upgradeRun = env_value('OPENHDID_UPGRADE_RUN');
+    if ($role === 'migrate' && $upgradeRun !== null && env_value('OPENHDID_UPGRADE_ACK') !== $upgradeRun) {
+        stop_on(["a guided upgrade is in progress (run {$upgradeRun}): it migrates the database itself, after its backup. Continue it with ./install.sh upgrade --resume, or step back with ./install.sh upgrade --rollback; ./install.sh upgrade --status shows where it stopped."]);
+    }
 
     $key = (string) env_value('APP_KEY', '');
     if ($key === '') {
@@ -989,6 +1003,128 @@ function demo_data(): void
 }
 
 /**
+ * The guided upgrade's connection check, with the candidate environment and the new image before
+ * anything changes: a wrong password shows here, not after an irreversible migration. The database
+ * with this role's account (the migrate service has the migration account), and every Valkey the
+ * session, cache and queue stores use: connect (AUTH), PING, and a probe key of its own deleted the
+ * way the sign-out and the restore delete (RedisKeySweep: SCAN, then UNLINK, else DEL), so a
+ * managed Valkey without those rights is found now, not during a rollback.
+ */
+function check_connect(): void
+{
+    boot_laravel();
+    $errors = [];
+    try {
+        DB::connection()->getPdo();
+        say('database connection ok ('.DB::connection()->getDatabaseName().')');
+    } catch (Throwable $e) {
+        $errors[] = 'database: '.$e->getMessage();
+    }
+
+    $connections = [];
+    if (config('session.driver') === 'redis') {
+        $connections[] = (string) (config('session.connection') ?: 'default');
+    }
+    if (config('cache.default') === 'redis') {
+        $connections[] = (string) (config('cache.stores.redis.connection') ?: 'cache');
+        $connections[] = (string) (config('cache.stores.redis.lock_connection') ?: 'default');
+    }
+    if (config('queue.default') === 'redis') {
+        $connections[] = (string) (config('queue.connections.redis.connection') ?: 'default');
+    }
+    // A bundled store the upgrade only creates (valkey-sessions from an installation before 1.14.0)
+    // does not run yet: the upgrade names it (OPENHDID_CONNECT_SKIP), the check after the start covers it.
+    $skip = env_list('OPENHDID_CONNECT_SKIP');
+    $seen = [];
+    foreach (array_unique($connections) as $name) {
+        $host = (string) config("database.redis.{$name}.host");
+        if (in_array($host, $skip, true)) {
+            say("Valkey {$name} ({$host}): created by the upgrade, checked after the start");
+
+            continue;
+        }
+        try {
+            $connection = Redis::connection($name);
+            $where = RedisKeySweep::location($connection);
+            if (isset($seen[$where])) {
+                continue;
+            }
+            $seen[$where] = true;
+            $connection->command('ping');
+            $probe = 'openhdid-upgrade-probe-'.bin2hex(random_bytes(6)).':';
+            // SETEX: phpredis takes SET's expiry only as an options array, Predis only as arguments.
+            $connection->command('setex', [$probe.'key', 120, '1']);
+            $deleted = (new RedisKeySweep)->sweep($connection, $probe);
+            if ($deleted !== 1) {
+                $errors[] = "Valkey {$name} ({$where}): the probe key was not found by SCAN or not deleted ({$deleted})";
+
+                continue;
+            }
+            say("Valkey {$name} ({$where}) ok: AUTH, PING, SCAN and UNLINK or DEL");
+        } catch (Throwable $e) {
+            $errors[] = "Valkey {$name}: ".$e->getMessage().' (the account needs PING, SETEX, SCAN and UNLINK or DEL)';
+        }
+    }
+    stop_on($errors);
+}
+
+/**
+ * The guided upgrade's checks of the candidate Compose configuration ("docker compose config
+ * --format json" with the operator's own files, "merged", and without them, "official"):
+ *   worker-watches-priority  the worker's queue list (its command, OPENHDID_WORKER_QUEUES) holds
+ *                            HDID_PRIORITY_QUEUE, else the sign-in links and codes never go out
+ *   no-override-shadow       an own file (compose.override.yaml …) that overrides what the release
+ *                            changes: command, mem_limit, configs or an environment value; a notice
+ *                            the upgrade turns into a question
+ * Prints "ERROR: …" and "notice: …" lines; exits 64 on an error.
+ *
+ * @param  list<string>  $invariants
+ */
+function upgrade_eval(array $invariants, string $input): int
+{
+    $data = json_decode($input, true);
+    if (! is_array($data) || ! is_array($data['merged']['services'] ?? null)) {
+        out("ERROR: upgrade-eval needs {\"merged\": <docker compose config --format json>, \"official\": …} on its input\n");
+
+        return 64;
+    }
+    $merged = $data['merged']['services'];
+    $official = is_array($data['official']['services'] ?? null) ? $data['official']['services'] : $merged;
+    $errors = 0;
+    foreach ($invariants as $invariant) {
+        if ($invariant === 'worker-watches-priority' && isset($merged['worker'])) {
+            $worker = $merged['worker'];
+            $environment = is_array($worker['environment'] ?? null) ? $worker['environment'] : [];
+            $priority = trim((string) ($environment['HDID_PRIORITY_QUEUE'] ?? '')) ?: 'priority';
+            $command = array_values(array_map('strval', (array) ($worker['command'] ?? [])));
+            $queues = $command[1] ?? (trim((string) ($environment['OPENHDID_WORKER_QUEUES'] ?? '')) ?: null);
+            if ($priority !== 'default' && $queues !== null && ! in_array($priority, explode(',', $queues), true)) {
+                out("ERROR: the worker listens on \"{$queues}\" but HDID_PRIORITY_QUEUE={$priority}: the sign-in links and codes would never go out. Remove the queue list from the worker's command (an override file) or put {$priority} first in it.\n");
+                $errors++;
+            }
+        } elseif ($invariant === 'no-override-shadow') {
+            foreach ($official as $name => $service) {
+                foreach (['command', 'mem_limit', 'configs', 'stop_grace_period'] as $key) {
+                    if (array_key_exists($key, $service) && ($merged[$name][$key] ?? null) != $service[$key]) {
+                        out("notice: an own Compose file changes {$name}.{$key}, which the release sets\n");
+                    }
+                }
+                foreach ((array) ($service['environment'] ?? []) as $variable => $value) {
+                    if (($merged[$name]['environment'][$variable] ?? null) !== $value) {
+                        out("notice: an own Compose file changes {$name}.environment.{$variable}, which the release sets\n");
+                    }
+                }
+            }
+        } elseif (! in_array($invariant, ['worker-watches-priority', 'no-override-shadow'], true)) {
+            out("ERROR: unknown upgrade check {$invariant}\n");
+            $errors++;
+        }
+    }
+
+    return $errors === 0 ? 0 : 64;
+}
+
+/**
  * The web role answers /up through PHP-FPM (readiness, the Compose health
  * check); with $live only nginx is asked (/alive), so a liveness probe does
  * not restart a container whose pool is merely busy.
@@ -1041,7 +1177,12 @@ switch ($command) {
         break;
     case 'healthcheck':
         exit(healthcheck(($argv[2] ?? '') === 'live'));
+    case 'check-connect':
+        check_connect();
+        break;
+    case 'upgrade-eval':
+        exit(upgrade_eval(array_slice($argv, 2), (string) stream_get_contents(STDIN)));
     default:
-        fwrite(STDERR, "usage: runtime.php check-env|nginx-config|tls-check|wait-db|demo-data|healthcheck\n");
+        fwrite(STDERR, "usage: runtime.php check-env|nginx-config|tls-check|wait-db|demo-data|healthcheck|check-connect|upgrade-eval\n");
         exit(64);
 }

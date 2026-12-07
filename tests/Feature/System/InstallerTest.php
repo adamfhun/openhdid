@@ -529,17 +529,18 @@ it('uses no bash 4 features and no early-exit pipes under pipefail', function ()
         expect(preg_match($pattern, $code))->toBe(0, "install.sh uses {$what}");
     }
 
-    expect($script)->toContain("set -euo pipefail\n", "unset COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES\n");
+    expect($script)->toContain("set -euo pipefail\n", "unset COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_ENV_FILES OPENHDID_ENV_FILE OPENHDID_DB_ENV_FILE\n");
 
-    // Every docker call goes through dk/dc (both read /dev/null) or run_web with its input given;
-    // the hdid:make-admin exec hands the terminal over on purpose.
+    // Every docker call goes through dk/dc (both read /dev/null), run_web with its input given, or
+    // reads /dev/null itself (the upgrade's candidate Compose call); the hdid:make-admin exec hands the
+    // terminal over and the upgrade's configuration check reads the candidate configuration on purpose.
     foreach (preg_split('/\R/', $code) as $line) {
         $trimmed = trim($line);
         // Printed advice (say, info, finding and its continuation lines) is text, not a call.
         if (! preg_match('/(^|[\s;(|&])docker\s/', $trimmed) || preg_match('/^(say|info|warn|die|finding|printf|")|command -v docker/', $trimmed)) {
             continue;
         }
-        expect($trimmed)->toMatch('/^dk\(\) \{ docker "\$@" <\/dev\/null; \}$|^dc\(\) \{ docker compose "\$@" <\/dev\/null; \}$|^docker compose run --rm --no-deps -T "\$@" 2>"\$err"|hdid:make-admin/', "a docker call without /dev/null: {$trimmed}");
+        expect($trimmed)->toMatch('/^dk\(\) \{ docker "\$@" <\/dev\/null; \}$|^dc\(\) \{ docker compose "\$@" <\/dev\/null; \}$|^docker compose run --rm --no-deps -T "\$@" 2>"\$err"|hdid:make-admin|^docker compose --project-directory .* <\/dev\/null$|\| docker run --rm -i --network none "\$APP_IMAGE:\$TGT" upgrade-eval /', "a docker call without /dev/null: {$trimmed}");
     }
     foreach (preg_split('/\R/', $code) as $line) {
         if (preg_match('/(^|[\s(])run_web\s/', $line) && ! str_contains($line, 'run_web()')) {

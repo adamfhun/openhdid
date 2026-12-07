@@ -889,3 +889,46 @@ Az azonosítók és a fejezetek / The ids and the chapters:
 | `LOG-01`…`LOG-09` | ismert naplóhibák (24 óra) / known log errors | 2., 3., 7., 10., 18.–20., 23. | `LOG-02` FIX-VALKEY-RECREATE, `LOG-04` FIX-CA-RESTART |
 | `INFRA-01`…`INFRA-04` | a kétgépes 10k infra gépe / the infra host | telepítési útmutató 15.8 | `INFRA-01` FIX-UP |
 | `K8S-01`, `K8S-02` | a 20k kimenet fájljai és az overlay / the 20k output | telepítési útmutató 15.5 | `K8S-01` FIX-PERMS |
+| `UPG-01` | félbemaradt vezetett frissítés / an interrupted guided upgrade | 25. | – (`./install.sh upgrade --resume` vagy `--rollback`) |
+
+## 25. Félbemaradt vezetett frissítés / An interrupted guided upgrade
+
+`UPG-01`: a `./install.sh upgrade` egy változtatás után megállt / stopped after a change.
+
+```sh
+./install.sh upgrade --status      # a futás, az utolsó kész lépés, a mentés, a migráció állapota
+./install.sh upgrade --resume      # folytatás az utolsó kész lépés után
+./install.sh upgrade --rollback    # visszalépés a frissítés előtti állapotra (megerősítéssel)
+```
+
+A vezetett frissítés minden lépés után rögzíti, hol tart (`.install/upgrade/current`), a lépései megismételhetők,
+a fájlcsere fájlonként atomi, a migráció leválasztott konténerben fut. Megszakítás (Ctrl-C, SSH-bontás,
+áramszünet) után a `--status` megmondja a lépést, és hogy a `--resume`, a `--rollback` vagy csak az utóbbi
+választható. A fájlcsere előtt megszakadt futást a munkamappa telepítője folytatja (a `--status` kiírja a
+parancsot: `bash .install/upgrade/<futás>/dl/install.sh upgrade --install-dir <mappa> --resume`), mert a mappa
+telepítője ilyenkor még a régi. Ha a migráció hibával vagy memóriahiánnyal állt meg, csak a visszalépés
+biztonságos: a félig lefutott DDL-t nem futtatjuk újra. A visszalépés migráció után a frissítés védett
+mentéséből állít vissza (`backup/<időbélyeg>_frissites-<forrás>-<cél>`): a mentés óta keletkezett adat elveszik,
+és mindenki kilép; az adatbázis- és a Valkey-image akkor sem lesz régebbi (a `compose.yaml` ezért a régi
+telepítő `check`-jében `FILES-07` figyelmeztetést adhat). Egy régebbi kiadásra visszalépve az újabb kiadás által
+létrehozott kötet (például az 1.14.0 előtti telepítésen a `valkey-sessions`-é) megmarad; a következő frissítés újra
+használja. Félbemaradt frissítés közben a `.env` egy
+`OPENHDID_UPGRADE_RUN` sort tartalmaz: egy kézi `docker compose up` ilyenkor nem migrál (a `migrate` szolgáltatás
+hibaüzenete erre a fejezetre mutat), és a tőle függő szolgáltatások sem indulnak; a `fix` nem fut, a `check` csak
+olvas, a `backup.sh` ütemezett futása kimarad (`backup/kihagyva.log`).
+
+The guided upgrade records after every step where it is (`.install/upgrade/current`), its steps can be repeated,
+the file swap is atomic per file, the migration runs in a detached container. After an interruption (Ctrl-C, a
+dropped SSH session, a power cut) `--status` names the step, and whether `--resume`, `--rollback` or only the
+latter is left. A run cut before the file swap goes on with the work folder's installer (`--status` prints the
+command: `bash .install/upgrade/<run>/dl/install.sh upgrade --install-dir <folder> --resume`), as the folder's own
+installer is still the old one then. If the migration stopped with an error or out of memory, only the rollback is
+safe: half-run DDL is never run again. After a migration the rollback restores from the upgrade's protected backup
+(`backup/<stamp>_frissites-<source>-<target>`): data written since the backup is lost, and everybody signs out;
+the database and Valkey images stay the newer ones even then (so `compose.yaml` may give a `FILES-07` warning in
+the old installer's `check`). Stepping back to an older release keeps a volume the newer one created (on an
+installation before 1.14.0 the one of `valkey-sessions`); the next upgrade uses it again. While an upgrade is unfinished `.env` holds an `OPENHDID_UPGRADE_RUN` line: a manual
+`docker compose up` does not migrate then (the `migrate` service's error points to this chapter), and the services
+that depend on it do not start either; `fix` does not run, `check` only reads, the scheduled `backup.sh` run is
+skipped (`backup/kihagyva.log`).
+

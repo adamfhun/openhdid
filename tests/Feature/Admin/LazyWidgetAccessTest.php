@@ -95,7 +95,7 @@ it('does not render the failed jobs when the placeholder snapshot is replayed wi
 
     $this->admin->syncRoles([Role::Supervisor->value]);
 
-    $test->call('$refresh')->assertForbidden()->assertDontSee('SECRET-EWS-ERROR');
+    refusedOrAnswered(fn () => $test->call('$refresh')->assertForbidden()->assertDontSee('SECRET-EWS-ERROR'));
 });
 
 it('still loads the failed jobs for an administrator', function (): void {

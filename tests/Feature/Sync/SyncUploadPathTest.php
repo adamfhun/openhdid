@@ -187,14 +187,21 @@ it('accepts only CSV and XLSX upload paths', function (): void {
         ->and(QueuedSyncs::isUpload('sync-uploadsX'.str_repeat('a', 40).'.csv'))->toBeFalse();
 });
 
-it('queues nothing for a non-text file field value: the server-side shape check is the guard there', function (): void {
+it('queues nothing for a non-text file field value, whether the field or the server-side shape check stops it', function (): void {
     $this->actingAs($this->admin);
 
-    Livewire::test(ManageSyncRuns::class)
+    $page = Livewire::test(ManageSyncRuns::class)
         ->mountAction('importFile')
         ->set('mountedActions.0.data.file', ['x' => 123])
-        ->callMountedAction()
-        ->assertNotified(__('EMD sync failed'));
+        ->callMountedAction();
+
+    // Since Filament 5.12.5 the field's own rule sees a non-text value too; before, it reached the action,
+    // whose server-side shape check refused it with a notification. That check stays for any other way in.
+    if ($page->errors()->has('mountedActions.0.data.file')) {
+        $page->assertHasActionErrors(['file' => __('The file has to be uploaded here; a file path cannot be given.')]);
+    } else {
+        $page->assertNotified(__('EMD sync failed'));
+    }
 
     expect(SyncRun::query()->count())->toBe(0)
         ->and(Storage::disk('local')->exists(SYNC_UPLOAD_ARCHIVE_CANARY))->toBeTrue()

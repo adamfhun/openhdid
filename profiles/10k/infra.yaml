@@ -35,7 +35,7 @@ x-logging: &logging
 
 services:
   mariadb:
-    image: mariadb:12.3.4@sha256:7a6c5d2070f93bb2b233ca818e46dc5ae2f25dd655f794e5216e36dba2d114a3
+    image: mariadb:12.3.4@sha256:627879448e584e4483ca080e2278c504e222324a745185b4e313a4e9a5ae3bba
     restart: unless-stopped
     # LOAD DATA LOCAL off on the server too: a restored dump (or any client) cannot make the server
     # read a file of the client's host. A command, not configs.content: a changed command makes a
@@ -43,7 +43,7 @@ services:
     # command (the replica's binary log) must repeat --local-infile=0.
     command: [--local-infile=0]
     # Relative paths of a Compose file start at its own folder: db.env is the one next to .env.
-    env_file: [../../db.env]
+    env_file: ["${OPENHDID_DB_ENV_FILE:-../../db.env}"]
     environment:
       MARIADB_DATABASE: ${DB_DATABASE:-openhdid}
       OPENHDID_RUNTIME_USER: ${DB_USERNAME:-openhdid}
@@ -70,7 +70,7 @@ services:
 
   # A sor, a zárak, a korlátszámlálók és a gyorsítótár (REDIS_HOST az alkalmazásgépeken).
   valkey:
-    image: valkey/valkey:9.2.1-alpine3.24@sha256:3ad5a213cb1bc2fd4a113c89b6248a88655a6bf1dda69519d04e03cd3e3d2742
+    image: valkey/valkey:9.2.1-alpine3.24@sha256:89a978dab433c98ba6dfcd06cb94a8adb57ccc465306d35e4e03bd3ce5083b66
     restart: unless-stopped
     command: [valkey-server, /etc/valkey/valkey.conf]
     configs:
@@ -94,7 +94,7 @@ services:
 
   # A munkamenetek (REDIS_SESSION_HOST az alkalmazásgépeken), saját jelszóval.
   valkey-sessions:
-    image: valkey/valkey:9.2.1-alpine3.24@sha256:3ad5a213cb1bc2fd4a113c89b6248a88655a6bf1dda69519d04e03cd3e3d2742
+    image: valkey/valkey:9.2.1-alpine3.24@sha256:89a978dab433c98ba6dfcd06cb94a8adb57ccc465306d35e4e03bd3ce5083b66
     restart: unless-stopped
     command: [valkey-server, /etc/valkey/valkey.conf]
     configs:

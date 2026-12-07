@@ -1,0 +1,454 @@
+# OpenHDID – frissítési leírás / upgrade manifest
+#
+# Minden kiadás frissítési teendője gépileg olvasható formában. Az ./install.sh upgrade ebből
+# vezeti a frissítést (bármely kiadott verzióról bármely későbbire), és ebből készül az UPGRADE.md és
+# a CHANGELOG „Frissítés előtt” része. A fájl a kiadás aláírt SHA256SUMS-ának része.
+# Every release's upgrade work, machine-readable: ./install.sh upgrade follows it from any released
+# version to any later one, and UPGRADE.md and the CHANGELOG "Before upgrading" part come from it.
+#
+# Nyelvtan / grammar (1-es formátum):
+#   - soronként egy elem; a # kezdetű és az üres sor nem számít; a behúzás csak olvashatóság
+#   - <művelet> <argumentum>… [kulcs=érték]… [-- <szöveg a sor végéig>]; az érték szóköz nélküli
+#   - release <X.Y.Z> date=<ÉÉÉÉ-HH-NN> status=published|unreleased|defective [fixed_by=X.Y.Z]
+#             rolling=yes|no downtime=restart|scheduler-stop|recreate|db-restart|maintenance
+#             signout=none|remember|all [signout_reason=<ID>]
+#     a következő release sorig minden művelet ehhez a kiadáshoz tartozik, és csak akkor hat, ha a
+#     forrásverzió régebbi nála; a kiadott szakasz csak text, advisory, manual és note sorral bővülhet
+#   - advisory <X.Y.Z> <ID> severity=info|warn|block   utólagos figyelmeztetés egy kiadásra (block: nem lehet cél)
+#   - env.add <KULCS> [active=no] [unless_file=yes] [alias=<RÉGI>] [secret=yes] [value=@computed:profile] [file=env|db.env]
+#   - env.remove <KULCS> | env.rename <RÉGI> <ÚJ> | env.keep <KULCS> -- <miért nincs teendő>
+#   - env.default <KULCS> to=@comment|@empty|=<új> -- <régi gyári érték>   (csak bájtra egyező értéket cserél)
+#   - env.secret <KULCS> detect=bundled_valkey gen=alnum32 recreate=<szolgáltatás>[,…]
+#   - migration <fájlnév> kind=additive|alter|data|destructive down=ok|empty|lossy [single_statement=yes|guarded=yes]
+#   - image.db mariadb|valkey|valkey-sessions | image-runtime <ID>
+#   - service.add|service.remove <név> | service.command <név> -- <régi parancs>
+#   - service.recreate <név>|all reason=configs|mem_limit|logging|secret|environment|command
+#   - queue.compat -- <osztályok> | sched.clear-locks | invariant <ID>
+#   - behavior <ID> detect=<felismerő> [decide=<ID>]
+#   - decide <ID> options=<o1>,<o2>… default=<o> [detect=<felismerő>]
+#   - option <ID> <o> [set=<KULCS>] [fix=<LELET>] [stop=yes] [downtime=…] [signout=…] [-- <érték>]
+#   - manual <ID> when=before|after|external [ack=yes] [block=yes] [detect=…] [probe=…] [doc=…]
+#   - note <ID> | requires compose=<X.Y>|mem_gb.<profil>=<n> | check <LELET> severity=offer|accepted
+#   - k8s.changed <út>… | k8s.manual <ID> | sum <melléklet> <sha256>
+#   - text <ID> hu|en -- <mondat>   (minden ID-hez pontosan egy hu és egy en sor)
+#   Szűrők minden műveleten / filters: role=single|leader|follower|infra|k8s profile=<profil> detect=<felismerő>
+#
+# Felismerők (a gazdagépen, install.sh detect_*): bundled_valkey, external_valkey,
+# external_valkey_without_password, external_db, database_stores, db_secret_file, adfs_configured,
+# smtp_without_tls, container_proxy_env, single_source_address, tls_off, profile_none_production,
+# empty_security_switch, empty:<KULCS>, production_empty:<KULCS>, production_false:<KULCS>,
+# value:<KULCS>=<érték>, override_present.
+# Szondák (a cél image-ben, csak olvasva, hdid:upgrade-probe): api_key_mobile, audit_hot_days,
+# demo_data, ids_template_quoted, pending_jobs, running_sync, valkey_used_memory.
+
+format 1
+
+release 1.0.0 date=2026-09-23 status=published rolling=yes downtime=restart signout=none
+  sum compose.yaml d4ec4b0564031efd3cdab2b63ce67e70c30e5849d076c98de6da2dc10b8a09d0
+
+release 1.0.1 date=2026-09-24 status=published rolling=yes downtime=restart signout=none
+
+release 1.1.0 date=2026-09-27 status=published rolling=no downtime=restart signout=none
+  migration 2026_09_24_120000_add_verification_source_to_client_phone_numbers kind=data down=ok
+
+release 1.1.1 date=2026-09-28 status=published rolling=yes downtime=restart signout=none
+
+release 1.2.0 date=2026-10-06 status=published rolling=no downtime=restart signout=remember signout_reason=SIGNOUT-REMEMBER-SSO
+  env.add EMD_SYNC_ID_LIST_URL
+  env.remove USER_ENTRA_MOBILE_CLIENT_ID
+  migration 2026_10_02_120000_create_sync_id_list_items_table kind=additive down=ok
+  migration 2026_10_03_100000_add_session_epoch_and_login_lockout_to_accounts kind=additive down=ok
+  migration 2026_10_03_100001_shorten_magic_link_validity kind=data down=empty
+  migration 2026_10_03_100002_forget_remember_tokens kind=destructive down=empty
+  migration 2026_10_04_100000_add_outbound_messages_recipient_index kind=additive down=ok
+  queue.compat -- App\Jobs\RunDirectorySync
+  image-runtime PHP-TIMEOUT
+  note LINK-VALIDITY
+  text SIGNOUT-REMEMBER-SSO hu -- A céges belépés eddig kéretlenül kiadott, 400 napos „emlékezz rám” sütije érvényét veszti: az érintettek egyszer újra belépnek.
+  text SIGNOUT-REMEMBER-SSO en -- The 400-day "remember me" cookie that company sign-in issued unasked stops working: those users sign in once more.
+  text PHP-TIMEOUT hu -- A PHP futási korlátja 120 helyett 300 másodperc (a hosszú fájlimport miatt).
+  text PHP-TIMEOUT en -- The PHP execution limit is 300 seconds instead of 120 (for long file imports).
+  text LINK-VALIDITY hu -- A belépési hivatkozás 3 nap helyett 12 óráig érvényes; a migráció a régi alapértéket és a tárolt levélsablont is átírja.
+  text LINK-VALIDITY en -- The sign-in link is valid for 12 hours instead of 3 days; the migration also rewrites the old default and the stored mail template.
+
+release 1.2.1 date=2026-10-06 status=published rolling=yes downtime=db-restart signout=none
+  image.db mariadb
+  sum compose.yaml 25ed30956d4fc3854aa4c540849a5fcdb13785cd4199f9d50a396cc368e95c2b
+
+release 1.3.0 date=2026-10-07 status=published rolling=yes downtime=db-restart signout=none
+  env.add DB_PASSWORD_FILE file=db.env active=no
+  migration 2026_10_07_100000_add_link_end_reason_and_pending_kind kind=additive down=ok
+  service.recreate mariadb reason=environment
+  manual DB-SECRET-FILE when=before ack=yes detect=db_secret_file
+  sum compose.yaml a8744d51a4a2f8193ccc2bb5d7997283be3237728eae988ef95621379d589930
+  text DB-SECRET-FILE hu -- Az adatbázis-jelszó titokfájlból jön (…_FILE a db.env-ben): a fájlt a mariadb és a migrate szolgáltatásba is csatolni kell a compose.override.yaml-ban.
+  text DB-SECRET-FILE en -- The database password comes from a secret file (…_FILE in db.env): mount the file into the mariadb and the migrate service as well, in compose.override.yaml.
+
+release 1.3.1 date=2026-10-08 status=published rolling=yes downtime=restart signout=none
+  sum compose.yaml 8d41db2defaaf81da20990e6845895339c8a7f40e0cda854501a34cd284b99c7
+
+release 1.3.2 date=2026-10-08 status=published rolling=yes downtime=recreate signout=none
+  service.recreate all reason=logging
+  note LOGS-LOST
+  sum compose.yaml 2822796f50d270b5393cf484a33cf660fe8af053128c3db9d3f20ced14e17ccf
+  text LOGS-LOST hu -- A naplózó-meghajtó local helyett json-file: minden konténer újra létrejön, és a korábbi naplók a docker compose logs kimenetéből eltűnnek.
+  text LOGS-LOST en -- The logging driver is json-file instead of local: every container is recreated, and the earlier logs disappear from docker compose logs.
+
+release 1.4.0 date=2026-10-09 status=published rolling=yes downtime=restart signout=none
+  env.add SHOW_SC
+
+release 1.4.1 date=2026-10-09 status=published rolling=yes downtime=restart signout=none
+  sum backup.sh 0df065a0cdcde7c018dde1802eeb56866c4cc1a5d035c34f6d49b8aa5bb7339a
+
+release 1.4.2 date=2026-10-09 status=published rolling=yes downtime=restart signout=none
+
+release 1.4.3 date=2026-10-10 status=published rolling=yes downtime=restart signout=none
+  image-runtime STRICT-START
+  env.secret REDIS_PASSWORD detect=bundled_valkey gen=alnum32 recreate=valkey,valkey-sessions
+  manual DB-PASSWORD-EMPTY when=before block=yes detect=production_empty:DB_PASSWORD
+  manual EXT-VALKEY-PASSWORD when=before block=yes detect=external_valkey_without_password
+  manual MOBILE-SIGNING when=external ack=yes probe=api_key_mobile
+  sum backup.sh d305c86c312d5e709c25100b6febfcd8c7d4a839cde542f53704b40953714b08
+  text STRICT-START hu -- Az induláskori ellenőrzés szigorúbb: ismeretlen APP_ENV, élesben üres adatbázis-jelszó és a mindenkit megbízhatónak vevő TRUSTED_PROXIES hiba; a frissítés ezt a csere előtt az új image-dzsel ellenőrzi.
+  text STRICT-START en -- The start-up check is stricter: an unknown APP_ENV, an empty database password in production and a TRUSTED_PROXIES that trusts everyone are errors; the upgrade checks this with the new image before the swap.
+  text DB-PASSWORD-EMPTY hu -- Élesben üres a DB_PASSWORD: az adatbázis-fióknak jelszót kell adni (ALTER USER a migrációs fiókkal), és a .env-be írni; utána indítsa újra a frissítést.
+  text DB-PASSWORD-EMPTY en -- DB_PASSWORD is empty in production: give the database account a password (ALTER USER with the migration account) and write it to .env, then run the upgrade again.
+  text EXT-VALKEY-PASSWORD hu -- A külső Valkey jelszó nélkül fut: állítson be jelszót a Valkey-n, és írja a REDIS_PASSWORD sorba; utána indítsa újra a frissítést.
+  text EXT-VALKEY-PASSWORD en -- The external Valkey runs without a password: set one on the Valkey and write it to REDIS_PASSWORD, then run the upgrade again.
+  text MOBILE-SIGNING hu -- A mobil háttérrendszer kulcsához aláíró titok kell (különben 401 signature_required): egyeztessen a mobil üzemeltetőjével, a titkot a panelen adja meg.
+  text MOBILE-SIGNING en -- The mobile backend's key needs a signing secret (otherwise 401 signature_required): agree with the mobile operator and set the secret in the panel.
+
+release 1.4.4 date=2026-10-10 status=published rolling=yes downtime=restart signout=none
+  env.add HDID_HTTP_PROXY
+  env.add HDID_NO_PROXY
+  manual PROXY-ENV when=before ack=yes detect=container_proxy_env
+  text PROXY-ENV hu -- A konténerek a környezetből kapnak proxyt (HTTP_PROXY): a worker és az ütemező ezt eddig követte, mostantól egyik konténer sem; a kimenő proxyt a HDID_HTTP_PROXY sorba kell írni.
+  text PROXY-ENV en -- The containers get a proxy from the environment (HTTP_PROXY): the worker and the scheduler used to follow it, from now on no container does; write the outbound proxy to HDID_HTTP_PROXY.
+
+release 1.4.5 date=2026-10-10 status=published rolling=yes downtime=restart signout=none
+
+release 1.5.0 date=2026-10-10 status=published rolling=yes downtime=restart signout=none
+
+release 1.5.1 date=2026-10-14 status=published rolling=yes downtime=restart signout=none
+  env.add USER_ADFS_EMAIL_CLAIM
+  env.add USER_ADFS_SCOPES
+  env.add USER_ADFS_RESOURCE
+  env.add CLIENT_ADFS_EMAIL_CLAIM
+  env.add CLIENT_ADFS_SCOPES
+  env.add CLIENT_ADFS_RESOURCE
+  env.add HDID_ADFS_DEBUG
+  behavior ADFS-ORDER detect=adfs_configured decide=ADFS-ORDER
+  decide ADFS-ORDER options=new,legacy default=new
+  option ADFS-ORDER legacy set=USER_ADFS_EMAIL_CLAIM -- email,upn,preferred_username,unique_name
+  option ADFS-ORDER legacy set=CLIENT_ADFS_EMAIL_CLAIM -- email,upn,preferred_username,unique_name
+  text ADFS-ORDER hu -- Az ADFS-belépés az e-mail-címet elsőként az emailaddress igényből veszi, és az access tokent is nézi.
+  text ADFS-ORDER en -- ADFS sign-in takes the e-mail address from the emailaddress claim first, and reads the access token too.
+  text ADFS-ORDER.new hu -- az új sorrend marad
+  text ADFS-ORDER.new en -- keep the new order
+  text ADFS-ORDER.legacy hu -- a régi sorrend (email, upn, preferred_username, unique_name) a USER_ és CLIENT_ADFS_EMAIL_CLAIM sorba
+  text ADFS-ORDER.legacy en -- the old order (email, upn, preferred_username, unique_name) in USER_ and CLIENT_ADFS_EMAIL_CLAIM
+
+release 1.5.2 date=2026-10-15 status=published rolling=yes downtime=restart signout=none
+
+release 1.6.0 date=2026-10-21 status=published rolling=yes downtime=restart signout=none
+  env.add CLIENT_LOGIN_REQUIRE_EMD
+  env.add HDID_MFA_PROVIDER_AMR
+  migration 2026_10_20_100000_add_blind_check_to_id_sessions kind=additive down=ok
+  migration 2026_10_20_100001_add_staff_mfa_to_users kind=additive down=ok
+  manual IDS-TEMPLATE when=before ack=yes probe=ids_template_quoted
+  manual MFA-MODES when=after
+  text IDS-TEMPLATE hu -- Listát váró ügyféltörzsnél az export kéréstörzsében a "{{ ids }}" helyett [{{ ids }}] kell (a panelen, az ügyféltörzs beállításainál).
+  text IDS-TEMPLATE en -- For a directory that expects a list, the export request body needs [{{ ids }}] instead of "{{ ids }}" (in the panel, in the directory settings).
+  text MFA-MODES hu -- A munkatársi kétlépcsős belépés bekapcsolása előtt legalább két módot engedélyezz (alapból ki van kapcsolva).
+  text MFA-MODES en -- Before turning on staff two-step sign-in, allow at least two methods (it is off by default).
+
+release 1.7.0 date=2026-10-21 status=defective fixed_by=1.7.1 rolling=yes downtime=db-restart signout=none
+  env.add COMPOSE_FILE value=@computed:profile
+  env.add HDID_SIZING_PROFILE active=no
+  env.add OPENHDID_NFS_SERVER active=no
+  env.add OPENHDID_NFS_PATH active=no
+  env.keep COMPOSE_PROFILES -- db -> db,redis: a meglévő .env változatlanul működik, a Valkey-re állás a 1.15.0 STORE-SWITCH döntése
+  env.keep SESSION_DRIVER -- database -> redis: a 1.15.0 STORE-SWITCH döntése
+  env.keep CACHE_STORE -- database -> redis: a 1.15.0 STORE-SWITCH döntése
+  env.keep QUEUE_CONNECTION -- database -> redis: a 1.15.0 STORE-SWITCH döntése
+  env.default OPENHDID_FPM_PM to=@comment -- dynamic
+  env.default OPENHDID_FPM_MAX_CHILDREN to=@comment -- 8
+  env.default OPENHDID_FPM_START_SERVERS to=@comment -- 2
+  env.default OPENHDID_FPM_MIN_SPARE_SERVERS to=@comment -- 2
+  env.default OPENHDID_FPM_MAX_SPARE_SERVERS to=@comment -- 4
+  env.default OPENHDID_DB_BUFFER_POOL to=@comment -- 512M
+  env.default OPENHDID_DB_MAX_CONNECTIONS to=@comment -- 200
+  migration 2026_10_21_100000_create_sync_run_changes_table kind=additive down=ok
+  migration 2026_10_21_100001_add_last_seen_at_to_users_and_clients_tables kind=additive down=ok
+  image.db mariadb
+  manual AUDIT-DAYS when=before ack=yes probe=audit_hot_days
+  decide PROFILE options=5k,10k-single,trial default=5k detect=profile_none_production
+  k8s.changed base overlays/10k overlays/20k
+  sum compose.yaml 1f30e51ba170f3be70255e7877964bbd0d0bcd706628b8c957547756be26915d
+  sum profile-5k.yaml d3eea3c04d4529b013bb51a7afa2cb0d578cc970d36ba5f58c39b64a85789d86
+  sum profile-10k.yaml 800b84b45575f024c59b06ac99119bace8580c0450014fa296e92befc83f9afa
+  text AUDIT-DAYS hu -- Az első éjjeli karbantartás a 150 napnál régebbi auditbejegyzéseket archívumba viszi; ha az adatbázisban kell maradniuk, a frissítés előtt emelje a panel „Auditnapló az adatbázisban (nap)” beállítását.
+  text AUDIT-DAYS en -- The first nightly maintenance moves audit entries older than 150 days to the archive; if they must stay in the database, raise the panel's "Audit log in the database (days)" setting before the upgrade.
+  text PROFILE hu -- Éles telepítés használati profil nélkül: a profil adja a memóriaplafonokat és a folyamatszámokat (COMPOSE_FILE); a régi aktív méretkulcsok sorsa a terv env-részében látszik.
+  text PROFILE en -- A production installation without a sizing profile: the profile sets the memory limits and process counts (COMPOSE_FILE); what happens to the old active sizing keys is in the env part of the plan.
+  text PROFILE.5k hu -- 5k: egy gép, legfeljebb 5000 egyidejű ügyfél (10 GB memória)
+  text PROFILE.5k en -- 5k: one host, up to 5,000 concurrent clients (10 GB of memory)
+  text PROFILE.10k-single hu -- 10k egy gépen (16 GB memória)
+  text PROFILE.10k-single en -- 10k on one host (16 GB of memory)
+  text PROFILE.trial hu -- kipróbálás, profil nélkül (élesre nem ajánlott)
+  text PROFILE.trial en -- trial, without a profile (not for production)
+
+release 1.7.1 date=2026-10-21 status=published rolling=yes downtime=restart signout=none
+
+release 1.8.0 date=2026-10-21 status=published rolling=yes downtime=restart signout=none
+
+release 1.8.1 date=2026-10-22 status=published rolling=yes downtime=restart signout=none
+  sum backup.sh 468509c353de8adfeb8c8f165ae247fda0b83a05432fbf52c732465e9d6b8c68
+
+release 1.9.0 date=2026-10-22 status=published rolling=no downtime=restart signout=none
+  queue.compat -- App\Jobs\QueueHeartbeat
+
+release 1.10.0 date=2026-10-23 status=published rolling=yes downtime=restart signout=none
+  env.add USER_SSO_MATCH
+  env.add USER_SSO_EMPLOYEE_ID_CLAIM
+  env.add CLIENT_SSO_MATCH
+  env.add CLIENT_SSO_EMPLOYEE_ID_CLAIM
+  env.add HDID_SSO_REQUIRE_SUBJECT
+  migration 2026_10_23_100000_create_sso_identities_table kind=additive down=ok
+  note SSO-BIND
+  text SSO-BIND hu -- Az első céges belépés a fiókot a szolgáltató azonosítójához köti; utána a fiók csak ezzel az azonosítóval lép be.
+  text SSO-BIND en -- The first company sign-in binds the account to the provider's identifier; from then on the account signs in only with that identifier.
+
+release 1.11.0 date=2026-10-23 status=unreleased rolling=yes downtime=restart signout=none
+  env.add SMS_DELIVERY_CHECKS
+  env.add OZEKI_STATUS_ACTION
+  env.add OZEKI_DELIVERED_STATUSES
+  env.add OZEKI_UNDELIVERED_STATUSES
+  migration 2026_10_23_120000_add_delivery_report_to_outbound_messages kind=additive down=ok
+  manual OZEKI-STATUS when=after detect=value:SMS_DRIVER=ozeki
+  text OZEKI-STATUS hu -- Ellenőrizze a saját Ozeki-átjárón a kézbesítési lekérdezés műveletét és állapotszavait (OZEKI_STATUS_ACTION, OZEKI_DELIVERED_STATUSES).
+  text OZEKI-STATUS en -- Check the delivery-report action and status words on your own Ozeki gateway (OZEKI_STATUS_ACTION, OZEKI_DELIVERED_STATUSES).
+
+release 1.11.1 date=2026-10-23 status=published rolling=yes downtime=restart signout=none
+
+release 1.12.0 date=2026-10-23 status=published rolling=yes downtime=restart signout=none
+  env.add CLIENT_ENTRA_TENANTS
+
+release 1.13.0 date=2026-10-24 status=unreleased rolling=yes downtime=restart signout=none
+
+release 1.13.1 date=2026-10-24 status=published rolling=yes downtime=restart signout=none
+
+release 1.14.0 date=2026-10-26 status=published rolling=no downtime=db-restart signout=all signout_reason=SIGNOUT-SESSIONS-MOVED
+  requires compose=2.24
+  requires mem_gb.5k=10
+  service.add valkey-sessions profile=redis
+  service.command worker -- worker default
+  service.recreate all reason=mem_limit
+  service.recreate valkey reason=configs
+  invariant worker-watches-priority
+  invariant no-override-shadow
+  env.default OPENHDID_NGINX_WORKERS to=@empty -- auto
+  env.add OPENHDID_NGINX_RATE_LIMIT
+  env.add OPENHDID_NGINX_RATE_BURST
+  env.add OPENHDID_NGINX_CONN_LIMIT
+  env.add OPENHDID_NGINX_CLIENT_TIMEOUT
+  env.add HDID_RATE_LIMIT_EXEMPT_NETWORKS
+  env.add REDIS_SESSION_HOST
+  env.add REDIS_SESSION_PORT
+  env.add REDIS_SESSION_PASSWORD secret=yes
+  env.add REDIS_SESSION_USERNAME
+  env.add REDIS_SESSION_DB
+  env.add HDID_PRIORITY_QUEUE
+  env.add MAIL_REQUIRE_TLS
+  env.add OPENHDID_FPM_MEMORY_LIMIT active=no
+  env.add OPENHDID_FPM_BACKLOG active=no
+  env.add OPENHDID_WEB_MEM_LIMIT active=no
+  env.add OPENHDID_DB_MEM_LIMIT active=no
+  env.add REDIS_DB active=no
+  env.add REDIS_CACHE_DB active=no
+  env.add REDIS_PREFIX active=no
+  env.add CACHE_PREFIX active=no
+  env.add OPENHDID_VALKEY_MAXMEMORY active=no
+  env.add OPENHDID_VALKEY_MEM_LIMIT active=no
+  env.add OPENHDID_VALKEY_SESSIONS_MAXMEMORY active=no
+  env.add OPENHDID_VALKEY_SESSIONS_MEM_LIMIT active=no
+  env.keep OPENHDID_FPM_MAX_CHILDREN -- a kommentált minta 16 -> 12; aktív sort a 1.7.0 env.default kezel
+  env.keep OPENHDID_DB_BUFFER_POOL -- a kommentált minta 2G -> 1G; aktív sort a 1.7.0 env.default kezel
+  env.keep OPENHDID_DB_MAX_CONNECTIONS -- a kommentált minta 200 -> 40; aktív sort a 1.7.0 env.default kezel
+  image-runtime NGINX-LIMITS
+  migration 2026_10_25_100000_widen_outbound_message_body kind=alter down=lossy single_statement=yes
+  migration 2026_10_26_100000_add_email_changed_by_admin_at_to_accounts kind=additive down=ok
+  behavior MAIL-STARTTLS detect=smtp_without_tls decide=MAIL-STARTTLS
+  decide MAIL-STARTTLS options=keep,smtps,disable-check,stop default=keep
+  option MAIL-STARTTLS smtps set=MAIL_SCHEME -- smtps
+  option MAIL-STARTTLS disable-check set=MAIL_REQUIRE_TLS -- false
+  option MAIL-STARTTLS stop stop=yes
+  behavior RATE-SINGLE-SOURCE detect=single_source_address
+  behavior HOST-FILTER detect=tls_off
+  manual VALKEY-MEMORY when=before ack=yes detect=bundled_valkey probe=valkey_used_memory
+  manual EXT-VALKEY-SECOND when=before block=yes detect=external_valkey
+  manual DEMO-DATA when=before block=yes probe=demo_data doc=TROUBLESHOOTING.md:BIZ-03
+  manual ROLES-REVIEW when=after
+  manual LB-MONITORING when=external detect=tls_off
+  k8s.manual K8S-INGRESS-NS
+  k8s.changed base overlays/10k overlays/20k
+  sum compose.yaml 08db466c0cc9cc5a4a25eed646b3bb9c6742bc0fb62db0f27ca7249e3eb0501c
+  sum backup.sh 724d3430b7ce83816eb6949a40cc9400937b683ce9e014a749d5c3e600bbf39c
+  sum profile-5k.yaml 2b3466d847e4516470ae8149a882bd8a53a2aaf84771b894b4633704ab51e701
+  sum profile-10k.yaml 81dc381d286a9862f018094d9bd20432ec672d56fc26e6f3767f2f1e04ec3b29
+  text SIGNOUT-SESSIONS-MOVED hu -- A munkamenetek a külön munkamenet-Valkey-be kerülnek: mindenki egyszer kilép.
+  text SIGNOUT-SESSIONS-MOVED en -- Sessions move to the separate session Valkey: everyone signs out once.
+  text NGINX-LIMITS hu -- Az nginx kéréskorlátot (20/s, löket 100, 16 egyidejű kapcsolat) és kiszolgálónév-szűrést kap (APP_URL, OPENHDID_EXTRA_HOSTS); minden szolgáltatásnak memóriaplafonja van.
+  text NGINX-LIMITS en -- nginx gets a request limit (20/s, burst 100, 16 concurrent connections) and a host-name filter (APP_URL, OPENHDID_EXTRA_HOSTS); every service has a memory limit.
+  text MAIL-STARTTLS hu -- SMTP-n a STARTTLS kötelező: ha a levelezőkiszolgáló nem ismeri, a levél nem megy ki.
+  text MAIL-STARTTLS en -- STARTTLS is required on SMTP: if the mail server does not offer it, mail does not go out.
+  text MAIL-STARTTLS.keep hu -- a kiszolgáló ismeri a STARTTLS-t, nincs teendő
+  text MAIL-STARTTLS.keep en -- the server offers STARTTLS, nothing to do
+  text MAIL-STARTTLS.smtps hu -- MAIL_SCHEME=smtps (a 465-ös, TLS-es port)
+  text MAIL-STARTTLS.smtps en -- MAIL_SCHEME=smtps (port 465, TLS)
+  text MAIL-STARTTLS.disable-check hu -- MAIL_REQUIRE_TLS=false (titkosítatlan levélküldés, csak belső hálón)
+  text MAIL-STARTTLS.disable-check en -- MAIL_REQUIRE_TLS=false (unencrypted mail, internal network only)
+  text MAIL-STARTTLS.stop hu -- most nem frissítek
+  text MAIL-STARTTLS.stop en -- do not upgrade now
+  text RATE-SINGLE-SOURCE hu -- A kéréskorlát forráscímenként számol: ha minden kérés egy címről jön (rootless Docker, terheléselosztó TRUSTED_PROXIES nélkül), adja meg a valódi kliens-címet (TRUSTED_PROXIES) vagy a kivételt (HDID_RATE_LIMIT_EXEMPT_NETWORKS).
+  text RATE-SINGLE-SOURCE en -- The request limit counts per source address: if every request comes from one address (rootless Docker, a load balancer without TRUSTED_PROXIES), pass the real client address (TRUSTED_PROXIES) or exempt it (HDID_RATE_LIMIT_EXEMPT_NETWORKS).
+  text HOST-FILTER hu -- TLS nélkül (terheléselosztó mögött) az ismeretlen kiszolgálónevű kérés elutasítva; a terheléselosztó felügyeletének címe az OPENHDID_MONITORING_ALLOW sorba kell.
+  text HOST-FILTER en -- Without TLS (behind a load balancer) a request with an unknown host name is refused; the load balancer's monitoring address belongs in OPENHDID_MONITORING_ALLOW.
+  text VALKEY-MEMORY hu -- A fő Valkey új plafonja 256 MB (noeviction): ha most ennél többet használ, a sorfeladatok megállnak; emelje az OPENHDID_VALKEY_MAXMEMORY értékét.
+  text VALKEY-MEMORY en -- The main Valkey's new limit is 256 MB (noeviction): if it uses more now, queued jobs stop; raise OPENHDID_VALKEY_MAXMEMORY.
+  text EXT-VALKEY-SECOND hu -- Külső Valkey mellett a munkamenetekhez egy második, allkeys-lru politikájú példány kell (REDIS_SESSION_*), a fő példányon noeviction.
+  text EXT-VALKEY-SECOND en -- With an external Valkey, sessions need a second instance with the allkeys-lru policy (REDIS_SESSION_*), and noeviction on the main one.
+  text DEMO-DATA hu -- Az adatbázisban demóadat van: élesben a migráció 64-es kóddal megáll; üres adatbázissal kell újrakezdeni (TROUBLESHOOTING.md, BIZ-03).
+  text DEMO-DATA en -- The database holds demo data: in production the migration stops with code 64; start again with an empty database (TROUBLESHOOTING.md, BIZ-03).
+  text ROLES-REVIEW hu -- Nézze át a szerepköröket az auditnaplóban (role.updated, role.created), és szükség esetén futtasd a hdid:make-admin parancsot.
+  text ROLES-REVIEW en -- Review the roles in the audit log (role.updated, role.created), and run hdid:make-admin if needed.
+  text LB-MONITORING hu -- A terheléselosztó felügyeleti címét vegye fel az OPENHDID_MONITORING_ALLOW sorba, különben a /health 403-at ad neki.
+  text LB-MONITORING en -- Add the load balancer's monitoring address to OPENHDID_MONITORING_ALLOW, otherwise /health answers it with 403.
+  text K8S-INGRESS-NS hu -- Más ingress-vezérlőnél a NetworkPolicy névterét a saját vezérlőre kell írni.
+  text K8S-INGRESS-NS en -- With another ingress controller, point the NetworkPolicy namespace at your controller.
+
+release 1.14.1 date=2026-10-26 status=published rolling=yes downtime=restart signout=none
+
+release 1.15.0 date=2026-10-26 status=published rolling=yes downtime=scheduler-stop signout=none
+  env.add COMPOSE_PROJECT_NAME active=no
+  sched.clear-locks
+  note SCHED-OVERLAP
+  check ENV-07 severity=offer
+  behavior STORE-SWITCH detect=database_stores decide=STORE-SWITCH
+  decide STORE-SWITCH options=later,now default=later
+  option STORE-SWITCH now fix=ENV-07 downtime=maintenance signout=all
+  manual VALKEY-CLI-DOCS when=after
+  k8s.changed base/kustomization.yaml
+  sum backup.sh 379ce857c92380ade250ef0b03bec1140066dfbb6fcb3bccd3d392182ab749f7
+  sum profile-10k-single.yaml 46ae5145f17bbc955683ef436e95abf4871eda60f4ee06eb398a85fa3a8c2238
+  sum profile-10k-infra.yaml e5409ae906a8c960aff32b798ccb8ca40fb116eab9c2e4c81381fd0d8cf26c9d
+  text SCHED-OVERLAP hu -- Az ütemezett feladatok zárja a futási időhöz igazodik; a frissítés a régi, 24 órás zárat leállított ütemező mellett törli.
+  text SCHED-OVERLAP en -- Scheduled task locks follow the run time; the upgrade clears the old 24-hour lock while the scheduler is stopped.
+  text STORE-SWITCH hu -- Munkamenet, gyorsítótár és sor még az adatbázisban: átállás most (leállással, egyszeri kiléptetéssel) vagy később a fix --only ENV-07 paranccsal.
+  text STORE-SWITCH en -- Sessions, cache and queue still use the database: switch now (downtime, one-time sign-out) or later with fix --only ENV-07.
+  text STORE-SWITCH.later hu -- később, a ./install.sh fix --only ENV-07 paranccsal
+  text STORE-SWITCH.later en -- later, with ./install.sh fix --only ENV-07
+  text STORE-SWITCH.now hu -- most, a frissítés végén (a sor kiürítése, egyszeri kiléptetés)
+  text STORE-SWITCH.now en -- now, at the end of the upgrade (the queue drained, a one-time sign-out)
+  text VALKEY-CLI-DOCS hu -- A korábbi valkey-cli példák hibásak voltak (a jelszó a gazdagép héjából, argumentumként): helyesen REDISCLI_AUTH a web konténerből (TROUBLESHOOTING.md).
+  text VALKEY-CLI-DOCS en -- The earlier valkey-cli examples were wrong (the password from the host shell, as an argument): use REDISCLI_AUTH from the web container (TROUBLESHOOTING.md).
+
+release 1.15.1 date=2026-11-03 status=unreleased rolling=no downtime=db-restart signout=all signout_reason=SIGNOUT-INSTALLATION-STAMP
+  migration 2026_11_02_100000_add_instant_twins_for_the_repeated_hour kind=additive down=ok
+  migration 2026_11_02_100001_keep_released_sso_bindings kind=alter down=lossy
+  migration 2026_11_02_100002_add_voided_to_id_sessions kind=additive down=ok
+  migration 2026_11_02_100003_clear_distance_of_unmatched_answer_checks kind=data down=empty
+  migration 2026_11_02_100004_purge_removed_client_answers kind=destructive down=empty
+  image.db mariadb
+  image.db valkey
+  image.db valkey-sessions
+  service.recreate mariadb reason=command
+  image-runtime VALKEY-SWEEP
+  manual EXT-VALKEY-SCAN when=before ack=yes detect=external_valkey
+  manual EWS-VERIFY-TLS when=before block=yes detect=production_false:EWS_VERIFY_TLS
+  behavior EWS-VERIFY-EMPTY detect=empty:EWS_VERIFY_TLS
+  manual MAIL-TEMPLATE-LINK when=after
+  sum compose.yaml facf4e18935d8d74d287e817abb415c90fded53445b0fc10587f917873c3f670
+  sum backup.sh 627862e6da3dfd0ebf520e9a0b49f0024f7d8323341a0da2d8715d3c42004fa0
+  sum profile-10k-infra.yaml 07594eca67f9032eb92efcf27a8702e6675692bb06cb02e12835a60ceb574146
+  text SIGNOUT-INSTALLATION-STAMP hu -- A munkamenetek, a második lépés és az „emlékezz rám” süti a telepítéshez kötött: mindenki egyszer kilép, és a korlátszámlálók nulláról indulnak.
+  text SIGNOUT-INSTALLATION-STAMP en -- Sessions, the second step and the "remember me" cookie are bound to the installation: everyone signs out once, and the rate counters start from zero.
+  text VALKEY-SWEEP hu -- A kiléptetés és a visszaállítás a Valkey-ből csak a telepítés előtagja alatti kulcsokat törli (SCAN, UNLINK vagy DEL), FLUSHDB nélkül: a várakozó sorfeladatok megmaradnak.
+  text VALKEY-SWEEP en -- Sign-out and restore delete only the installation's prefixed keys from Valkey (SCAN, UNLINK or DEL), without FLUSHDB: queued jobs survive.
+  text EXT-VALKEY-SCAN hu -- A külső Valkey alkalmazás-felhasználójának a SCAN és az UNLINK (vagy a DEL) parancs kell; a FLUSHDB már nem.
+  text EXT-VALKEY-SCAN en -- The external Valkey's application user needs SCAN and UNLINK (or DEL); FLUSHDB is no longer needed.
+  text EWS-VERIFY-TLS hu -- Élesben EWS_VERIFY_TLS=false mellett a konténer nem indul: a belső CA-t tegye a ca mappába, és törölje a sort (vagy írja true-ra).
+  text EWS-VERIFY-TLS en -- With EWS_VERIFY_TLS=false in production the container does not start: put the internal CA in the ca folder and remove the line (or set it to true).
+  text EWS-VERIFY-EMPTY hu -- Az üres EWS_VERIFY_TLS sor ezentúl bekapcsolt tanúsítvány-ellenőrzést jelent; kikapcsolni csak a kifejezett false kapcsolja.
+  text EWS-VERIFY-EMPTY en -- An empty EWS_VERIFY_TLS line now means the certificate check is on; only an explicit false turns it off.
+  text MAIL-TEMPLATE-LINK hu -- A testreszabott belépési levélsablont nézze át: a hivatkozás a törzsben maradjon, a tárgyban nem lehet.
+  text MAIL-TEMPLATE-LINK en -- Review a customised sign-in mail template: the link stays in the body, it may not be in the subject.
+
+release 1.15.2 date=2026-11-04 status=published rolling=yes downtime=restart signout=none
+  sum backup.sh 4f9c9ba55e034a5379bc8d740886f8fdddf5ddf65adfe5799a6ccca7afb8db06
+
+release 1.15.3 date=2026-11-09 status=published rolling=yes downtime=restart signout=none
+
+release 1.15.4 date=2026-11-12 status=published rolling=yes downtime=db-restart signout=none
+  image.db mariadb
+  sum compose.yaml 0f1417456bc27635182890d80d60d5e560fa444a893b8d0021a1151f3ac8079b
+  sum profile-10k-infra.yaml e24d759df1b170368029e7ae0cb28bb76cc8f4577a0eeb6a63cc98bbe14b17eb
+
+release 1.15.5 date=2026-11-18 status=published rolling=no downtime=restart signout=none
+  migration 2026_11_12_100000_widen_outbound_message_status kind=alter down=empty single_statement=yes
+  migration 2026_11_18_100000_bind_answer_checks_to_the_answer_revision kind=additive down=ok
+  migration 2026_11_18_100001_clear_login_links_from_message_subjects kind=data down=empty
+  migration 2026_11_18_100002_remember_undecided_client_moves kind=additive down=ok
+  behavior SECURE-BOOL-EMPTY detect=empty_security_switch
+  manual SESSION-HTTP-ONLY when=before block=yes detect=production_false:SESSION_HTTP_ONLY
+  sum backup.sh 4ef39632cf18ac73242f4c5b58b127af5e65a483b472ba3e8203a71a1383a1a9
+  text SECURE-BOOL-EMPTY hu -- A SESSION_SECURE_COOKIE, a SESSION_HTTP_ONLY, a HDID_CSP_ENABLED, a HDID_SSO_REQUIRE_SUBJECT és a CLIENT_LOGIN_REQUIRE_EMD üres sora ezentúl a bekapcsolt védelmet jelenti; kikapcsolni csak a kifejezett false kapcsolja.
+  text SECURE-BOOL-EMPTY en -- An empty SESSION_SECURE_COOKIE, SESSION_HTTP_ONLY, HDID_CSP_ENABLED, HDID_SSO_REQUIRE_SUBJECT or CLIENT_LOGIN_REQUIRE_EMD line now means the protection is on; only an explicit false turns it off.
+  text SESSION-HTTP-ONLY hu -- Élesben SESSION_HTTP_ONLY=false mellett a konténer nem indul: törölje a sort (vagy írja true-ra).
+  text SESSION-HTTP-ONLY en -- With SESSION_HTTP_ONLY=false in production the container does not start: remove the line (or set it to true).
+
+release 1.16.0 date=2026-11-19 status=published rolling=no downtime=db-restart signout=none
+  env.add HDID_ERROR_MAIL_TO
+  env.add HDID_ERROR_MAIL_STATUSES
+  migration 2026_11_18_100003_cap_the_longest_new_pin_at_ten_digits kind=data down=empty
+  migration 2026_11_18_100004_add_phone_from_call_permission kind=data down=ok
+  image.db valkey
+  image.db valkey-sessions
+  manual PIN-HIDDEN when=after
+  sum compose.yaml 69f1a4a0f7a947f19c8a6795e236facd3424fa8ecc798be776a0a400a0fdd40b
+  sum profile-10k-infra.yaml 1ce24b5f4e133312a971111e933d9ed336933bf3e2d576b71c255c0210adea42
+  text PIN-HIDDEN hu -- Az ügyintézők a PIN-beállító ablakban már nem látják a PIN-t; ha személyesen szokták megmondani, kapcsolja be a PIN mutatását a beállításokban. „Egyedi PIN-ek” mellett a legrövidebb PIN legalább 6.
+  text PIN-HIDDEN en -- Agents no longer see the PIN in the PIN dialog; if they tell it in person, turn on showing the PIN in the settings. With "Unique PINs" the shortest PIN is at least 6.
+
+release 1.16.1 date=2026-11-23 status=published rolling=yes downtime=db-restart signout=none
+  image.db mariadb
+  image.db valkey
+  image.db valkey-sessions
+  note VALKEY-92
+  sum compose.yaml 4d58d138d226453e840b9836c6ce123a411282580b469e5867d4e39fedf4d5c8
+  sum profile-10k-infra.yaml 78c4f2cea4bf5759e8fb89e8bb629ae9db3a80e0c75ce4316611512e5104f00e
+  text VALKEY-92 hu -- A Valkey 9.2 új formátumban írja az adatfájlját, amelyet a régebbi Valkey nem olvas: a visszalépés a Valkey-image-et nem állítja vissza.
+  text VALKEY-92 en -- Valkey 9.2 writes its data file in a new format that older Valkey cannot read: a rollback does not restore the Valkey image.
+
+release 1.16.2 date=2026-11-30 status=published rolling=yes downtime=db-restart signout=none
+  image.db mariadb
+  image.db valkey
+  image.db valkey-sessions
+  sum compose.yaml 6eba1299e6bb41fa07ec7a51cceb28f12a40f9d54a7ca6a225611096d8eabd09
+  sum profile-10k-infra.yaml b22f313d3607f1391ddcad76e84108921e58a502a35d0b4a63133e2d40b61643
+
+release 1.16.3 date=2026-12-02 status=published rolling=yes downtime=restart signout=none
+
+release 1.17.0 date=2026-12-07 status=published rolling=yes downtime=db-restart signout=none
+  image-runtime UPGRADE-CHECKS
+  note UPGRADE-COMMAND
+  image.db mariadb
+  image.db valkey
+  image.db valkey-sessions
+  sum compose.yaml 2ab0b13b88d7386149d2960be86e024cf9118c992ec0933e9edc62d145815098
+  sum backup.sh 48730699f8c7a00eedccc3a313e18a26afccc2919b3be1167ee9bb53b962a30d
+  sum profile-10k-infra.yaml ab6460a7a01515943b7f32fd864a73a2776995245b9daa688e9ea76ca7e0ccb5
+  text UPGRADE-CHECKS hu -- Az image új parancsai a vezetett frissítéshez: check-connect (adatbázis és Valkey a jelölt beállításokkal) és upgrade-eval (a jelölt Compose-beállítás); a migrate szerep frissítés közben csak a frissítő hívására fut.
+  text UPGRADE-CHECKS en -- New image commands for the guided upgrade: check-connect (the database and Valkey with the candidate settings) and upgrade-eval (the candidate Compose configuration); during an upgrade the migrate role runs only for the upgrade itself.
+  text UPGRADE-COMMAND hu -- Az 1.17.0-tól az ./install.sh upgrade vezeti a frissítést (terv, jóváhagyás, ellenőrzött mentés, csere, migráció, ellenőrzés, visszalépés); a compose.yaml env_file sorai változóból jönnek, a worker, a sync-worker és az ütemező leállítási türelmi időt kap.
+  text UPGRADE-COMMAND en -- From 1.17.0 on ./install.sh upgrade leads the upgrade (plan, approval, checked backup, swap, migration, check, rollback); the env_file lines of compose.yaml come from variables, the worker, the sync-worker and the scheduler get a stop grace period.
