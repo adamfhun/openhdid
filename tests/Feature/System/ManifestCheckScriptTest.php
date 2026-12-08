@@ -115,6 +115,40 @@ it('refuses a changed item of a published section, but takes a late note', funct
         ->and($grown->exitCode())->toBe(0, $grown->errorOutput());
 });
 
+it('checks the CHANGELOG list in the newest release\'s own block, also below an unreleased one', function (): void {
+    $installer = base_path('deploy/openhdid/repo/install.sh');
+    if (! is_file($installer)) {
+        test()->markTestSkipped('The installer is not part of this tree.');
+    }
+    $tree = sys_get_temp_dir().'/hdid-manifest-'.bin2hex(random_bytes(4));
+    mkdir($tree, 0o755, true);
+    copy($installer, $tree.'/install.sh');
+    file_put_contents($tree.'/upgrade.manifest', "format 1\nrelease 1.0.0 date=2026-01-01 status=published rolling=yes downtime=restart signout=none\n"
+        ."release 1.1.0 date=2026-02-01 status=published rolling=no downtime=db-restart signout=none\n  image.db mariadb\n");
+    file_put_contents($tree.'/UPGRADE.md', "<!-- install.sh upgrade doc --lang hu -->\n<!-- /install.sh upgrade doc -->\n<!-- install.sh upgrade doc --lang en -->\n<!-- /install.sh upgrade doc -->\n");
+    manifestScriptRun(['docs', '--tree', $tree]);
+    $list = fn (string $language): string => rtrim(Process::path($tree)->run(['bash', $tree.'/install.sh', 'upgrade', 'doc', '--changelog', '--since', '1.0.0', '--until', '1.1.0', '--lang', $language])->output());
+    $release = "## [1.1.0] – 2026-02-01\n\n### Magyar\n- Javítás.\n\n**Frissítés előtt:**\n{$list('hu')}\n\n### English\n- A fix.\n\n**Before upgrading:**\n{$list('en')}\n\n";
+    $unreleased = "## [Unreleased]\n\n### Magyar\n- Kivétel.\n\n**Frissítés előtt:** migráció nincs.\n\n### English\n- A waiver.\n\n**Before upgrading:** no migration.\n\n";
+    $check = function (string $changelog) use ($tree): ProcessResult {
+        file_put_contents($tree.'/CHANGELOG.md', "# Changelog\n\n".$changelog);
+
+        return manifestScriptRun(['docs', '--tree', $tree, '--check']);
+    };
+
+    $alone = $check($release);
+    $below = $check($unreleased.$release);
+    $missing = $check($unreleased."## [1.1.0] – 2026-02-01\n\n### Magyar\n- Javítás.\n\n### English\n- A fix.\n\n");
+    $upcoming = $check(str_replace('## [1.1.0] – 2026-02-01', '## [Unreleased]', $release));
+
+    expect($list('hu'))->toContain('mariadb')
+        ->and($alone->exitCode())->toBe(0, $alone->output().$alone->errorOutput())
+        ->and($below->exitCode())->toBe(0, $below->output().$below->errorOutput())
+        ->and($missing->exitCode())->toBe(1)
+        ->and($missing->output().$missing->errorOutput())->toContain('CHANGELOG.md (hu, 1.1.0)')
+        ->and($upcoming->exitCode())->toBe(0, $upcoming->output().$upcoming->errorOutput());
+});
+
 it('asks for the full upgrade matrix on a minor release and names the previous one', function (): void {
     [$clone, $tree] = manifestScriptRepositories();
     file_put_contents($tree.'/upgrade.manifest', "format 1\nrelease 1.0.0 date=2026-01-01 status=published rolling=yes downtime=restart signout=none\n");

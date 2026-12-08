@@ -452,3 +452,5 @@ release 1.17.0 date=2026-12-07 status=published rolling=yes downtime=db-restart 
   text UPGRADE-CHECKS en -- New image commands for the guided upgrade: check-connect (the database and Valkey with the candidate settings) and upgrade-eval (the candidate Compose configuration); during an upgrade the migrate role runs only for the upgrade itself.
   text UPGRADE-COMMAND hu -- Az 1.17.0-tól az ./install.sh upgrade vezeti a frissítést (terv, jóváhagyás, ellenőrzött mentés, csere, migráció, ellenőrzés, visszalépés); a compose.yaml env_file sorai változóból jönnek, a worker, a sync-worker és az ütemező leállítási türelmi időt kap.
   text UPGRADE-COMMAND en -- From 1.17.0 on ./install.sh upgrade leads the upgrade (plan, approval, checked backup, swap, migration, check, rollback); the env_file lines of compose.yaml come from variables, the worker, the sync-worker and the scheduler get a stop grace period.
+
+release 1.17.1 date=2026-12-08 status=published rolling=yes downtime=restart signout=none

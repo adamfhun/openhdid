@@ -4,6 +4,24 @@ All notable changes of OpenHDID releases. The format follows [Keep a Changelog](
 
 Az OpenHDID kiadásainak lényeges változásai. Minden bejegyzés magyarul és angolul is szerepel.
 
+## [1.17.1] – 2026-12-08
+
+### Magyar
+- Biztonság, segéd-image: indokolt, rövid határidejű kivétel a Valkey-image busybox-leletére (CVE-2026-140044, a busybox, a busybox-binsh és az ssl_client 1.37.0-r31-es csomagja, 2027-01-31-ig). A közlemény a `busybox-extras-openrc` csomag webszerver-indítóját írja le; a Valkey-image-ben sem ez a csomag, sem a busybox httpd-je nincs meg. A gyártó a december 7-i újraépítésben csak az OpenSSL-t frissítette; az új busyboxszal érkező digest a szokásos platformfrissítéssel kerül be, a kivétel más verzióra nem szól. A `.github/scripts/helper-images.trivyignore.yaml` most rendszercsomagot is megnevezhet (csomagazonosító pontos verzióval); a heti vizsgálat a kiadás címkéjéről olvassa, ezért ezzel a kiadással lép életbe.
+- A dokumentumok verziója 1.17.1.
+
+**Frissítés előtt:** az 1.17.0-ról `./install.sh upgrade`. Migráció és új telepítési kulcs nincs, a `compose.yaml`, a profilfájlok és a MariaDB- és a Valkey-image sem változik, ezért csak az alkalmazás konténerei jönnek újra létre. Az 1.16.x-ről az 1.17.0 teendőivel is (egyszeri átvezetés, új MariaDB- és Valkey-image). A frissítési leírás szerint:
+- Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
+- Migráció: 0
+
+### English
+- Security, helper image: a justified, short-lived waiver for the busybox finding of the Valkey image (CVE-2026-140044, the busybox, busybox-binsh and ssl_client packages 1.37.0-r31, until 2027-01-31). The advisory describes the web server start script of the `busybox-extras-openrc` package; neither that package nor the busybox httpd is in the Valkey image. The publisher's rebuild of December 7 updated only OpenSSL; the digest with the new busybox comes with the usual platform update, and the waiver covers no other version. `.github/scripts/helper-images.trivyignore.yaml` may now name a system package too (a package URL with the exact version); the weekly scan reads it from the release tag, so it takes effect with this release.
+- The documents carry version 1.17.1.
+
+**Before upgrading:** from 1.17.0 `./install.sh upgrade`. No migration and no new deployment key; `compose.yaml`, the profile files and the MariaDB and Valkey images do not change either, so only the application containers are created again. From 1.16.x with the items of 1.17.0 as well (one-time bootstrap, new MariaDB and Valkey images). By the upgrade manifest:
+- Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes
+- Migrations: 0
+
 ## [1.17.0] – 2026-12-07
 
 ### Magyar

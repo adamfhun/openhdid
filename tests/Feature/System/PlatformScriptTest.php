@@ -670,7 +670,7 @@ it('never waives a finding in the release gate of the OpenHDID image', function 
         ->and($release)->not->toMatch('/ignorefile|trivyignore|waivers/i');
 });
 
-it('waives a helper image finding only by its id and exact path, with a reason, for the reviewed gosu', function (): void {
+it('waives a helper image finding only by its id and exact path or exact package version, with a reason, for the reviewed gosu', function (): void {
     // The file belongs to both layouts (deploy/openhdid/repo in the main repository, the root of the
     // exported tree); a missing file is a defect, not a reason to skip.
     $path = collect([base_path('deploy/openhdid/repo/.github/scripts/helper-images.trivyignore.yaml'), base_path('.github/scripts/helper-images.trivyignore.yaml')])
@@ -680,9 +680,12 @@ it('waives a helper image finding only by its id and exact path, with a reason, 
 
     // Comments aside, the file is the one key and complete entries in exactly this form: Trivy stops on a
     // YAML error (an unquoted ": " or a backslash escape in a statement), and a glob, a quoted or escaped
-    // path or a missing path would waive too much. The dates are the preflight's to check (against today).
+    // path or a missing path would waive too much. A system package (an apk finding has no path) is named by
+    // its package URL with the exact version and no qualifiers: every architecture, no other version.
+    // The dates are the preflight's to check (against today).
     $entry = '  - id: (?<id>CVE-\d{4}-\d{4,}|GHSA(?:-[0-9a-z]{4}){3})\n'
-        .'    paths:\n(?<paths>(?:      - [A-Za-z0-9._+-][A-Za-z0-9._\/+-]*\n)+)'
+        .'(?:    paths:\n(?<paths>(?:      - [A-Za-z0-9._+-][A-Za-z0-9._\/+-]*\n)+)'
+        .'|    purls:\n(?<purls>(?:      - pkg:[a-z]+\/[a-z0-9._-]+\/[a-z0-9._+-]+@[0-9][A-Za-z0-9._+-]*\n)+))'
         .'    statement: "(?<statement>[^"\\\\\x00-\x1f]{20,})"\n'
         .'    expired_at: (?<date>\d{4}-\d{2}-\d{2})\n';
     $body = (string) preg_replace('/^#.*\n/m', '', $waivers);
