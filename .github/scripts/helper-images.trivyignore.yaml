@@ -47,19 +47,6 @@
 # Kiegészítés, 2026-11-30 (gosu 1.20, mariadb:12.3.4): a govulncheck 1.10.0 (-mode binary) szerint a
 # gosu 1.20 egyetlen sérülékenységet sem ér el (a 1.19 elérhető CVE-2026-61801-ét is javítja); a Trivy
 # a kivételeken kívül nem talál javítható HIGH/CRITICAL leletet. A kivételek azonosítói és dátumai változatlanok.
-#
-# busybox a Valkey-image-ben (valkey/valkey, címke 9.2.1-alpine3.24, sha256:89a978dab433…, Alpine 3.24.4), felülvizsgálva
-# 2026-12-07-én, a gyártó újraépítéséig:
-# - A CVE-2026-140044 (2026-12-01) a busybox-extras-openrc csomag webszerver-indítóját írja le: a busybox
-#   httpd-jét rootként, a gyökérmappából indítja. Az Alpine a javítást (1.37.0-r32) a közös busybox
-#   forráscsomag minden alcsomagjára kiadta, ezért a Trivy a busybox, a busybox-binsh és az ssl_client
-#   1.37.0-r31-es csomagját is jelzi.
-# - A Valkey-image-ben amd64-en és arm64-en sincs busybox-extras és openrc csomag, a busyboxban nincs httpd
-#   applet (busybox --list), /etc/init.d és /etc/conf.d mappa sincs; a konténer a tini-vel közvetlenül a
-#   valkey-server-t indítja. Az érintett indító és a webszerver tehát nincs az image-ben.
-# - A gyártó a 2026-12-07-i újraépítésben csak az OpenSSL-t frissítette (3.5.10), a busyboxot nem (az
-#   alpine:3.24 alap-image még nem frissült). Az új digest a platform.sh-val kerül be; a kivétel a
-#   1.37.0-r31-es csomagokra szól, más verzióra nem, és rövid határidővel jár le.
 vulnerabilities:
   - id: CVE-2025-61726
     paths:
@@ -196,10 +183,3 @@ vulnerabilities:
       - usr/local/bin/gosu
     statement: "A gosu Go 1.24.6-os szabványkönyvtárának lelete (net/http); a gosu binárisában nincs net/http (részletek a fájl fejlécében)"
     expired_at: 2027-02-10
-  - id: CVE-2026-140044
-    purls:
-      - pkg:apk/alpine/busybox@1.37.0-r31
-      - pkg:apk/alpine/busybox-binsh@1.37.0-r31
-      - pkg:apk/alpine/ssl_client@1.37.0-r31
-    statement: "A busybox-extras-openrc webszerver-indítójának lelete; a Valkey-image-ben sem ez a csomag, sem a httpd applet nincs meg (részletek a fájl fejlécében)"
-    expired_at: 2027-01-31

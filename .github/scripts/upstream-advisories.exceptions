@@ -3,8 +3,10 @@
 # Az upstream-advisories.sh a forrásból épített összetevők (nginx, libcurl, PHP, phpredis, headers-more)
 # verzióit veti össze a gyártók közleményeivel: a kiadás előtti ellenőrzés megáll, a heti vizsgálat
 # (security-scan.yml) riaszt, ha egy közlemény a használt verziót érinti. Ide csak olyan közlemény
-# kerülhet, amely az image-et bizonyíthatóan nem érinti, mert a hibás rész nincs a buildben. A fájl
-# nyilvános: a telepítő is látja, mit tartunk nem érintettnek, és miért.
+# kerülhet, amely az image-et bizonyíthatóan nem érinti, mert a hibás rész nincs a buildben, vagy
+# (megrendelői döntés, 2026-12-11) befordított ugyan, de csak olyan opcióval vagy hívással érhető el,
+# amelyet sem az alkalmazás, sem a Guzzle nem használ („nem használt: …”, „nem érhető el: …”), rövid
+# felülvizsgálati határidővel. A fájl nyilvános: a telepítő is látja, mit tartunk nem érintettnek, és miért.
 #
 # Soronként egy kivétel:  komponens | közlemény-azonosító | felülvizsgálat | indoklás
 #   komponens       nginx, libcurl, php, phpredis vagy headers-more
@@ -17,3 +19,29 @@
 #
 # Minta (megjegyzésként, nem kivétel):
 # nginx | CVE-2026-56434 | 2027-05-01 | nincs befordítva: --without-http_ssi_module (Dockerfile)
+
+# libcurl 8.23.0: a curl a 8.24.0-ban eltávolította az NTLM-et (docs/DEPRECATE.md), az EWS-levelezés
+# NTLM-es Exchange-hez pedig ezzel jelentkezik be. A javított régebbi ágak (8.14.4, 8.16.3, 8.20.3) nem
+# nyilvánosak, ezért a libcurl a 8.23.0-n marad (megrendelői döntés, 2026-12-11), amíg a levelezésnek
+# NTLM kell. A 8.24.0-ban javított közlemények közül egyik sem érhető el: a hibás rész nincs a buildben
+# (./configure --with-openssl --with-nghttp2 --with-zlib --enable-ntlm, csak HTTP-alapú protokollok),
+# vagy olyan curl-opció kell hozzá, amelyet az alkalmazás (csak CURLOPT_HTTPAUTH és CURLOPT_USERPWD az
+# EWS-hez) és a Guzzle (a sütiket és az átirányítást maga kezeli) nem állít.
+libcurl | CVE-2026-125700 | 2027-02-28 | kikapcsolva: --disable-smtp --disable-imap (a hibához előbb SMTP- vagy IMAP-átvitel kell)
+libcurl | CVE-2026-125701 | 2027-02-28 | nincs befordítva: HTTP/3 (nincs --with-ngtcp2, --with-nghttp3 vagy --with-quiche)
+libcurl | CVE-2026-124335 | 2027-02-28 | nincs befordítva: Schannel (Windows-háttér; a build --with-openssl)
+libcurl | CVE-2026-124334 | 2027-02-28 | nincs befordítva: SCP (nincs --with-libssh vagy --with-libssh2)
+libcurl | CVE-2026-124332 | 2027-02-28 | nincs befordítva: Schannel (Windows-háttér; a build --with-openssl)
+libcurl | CVE-2026-115529 | 2027-02-28 | nincs befordítva: Schannel (Windows-háttér; a build --with-openssl)
+libcurl | CVE-2026-115528 | 2027-02-28 | nincs befordítva: wolfSSL (a build --with-openssl)
+libcurl | CVE-2026-111953 | 2027-02-28 | nincs befordítva: GnuTLS és Apple SecTrust (a build --with-openssl, Linuxon)
+libcurl | CVE-2026-111484 | 2027-02-28 | nincs befordítva: Apple SecTrust (csak macOS-en; a build Linuxos, --with-openssl)
+libcurl | CVE-2026-111483 | 2027-02-28 | nincs befordítva: GnuTLS (a build --with-openssl)
+libcurl | CVE-2026-111482 | 2027-02-28 | nincs befordítva: libssh2 (nincs --with-libssh2)
+libcurl | CVE-2026-124333 | 2027-02-28 | nem használt: kulcsrögzítés (CURLOPT_PINNEDPUBLICKEY) és TLS korai adat (CURLSSLOPT_EARLYDATA) együtt kell; az alkalmazás és a Guzzle egyiket sem állítja
+libcurl | CVE-2026-111954 | 2027-02-28 | nem érhető el: egy sikertelen átirányítás után ugyanazon a kezelőn nem HTTP-protokollú átvitel kell; a buildben csak HTTP-alapú protokoll van, az alkalmazás csak https-t használ, az átirányítást a Guzzle kezeli, nem a curl
+libcurl | CVE-2026-111952 | 2027-02-28 | nem használt: OpenSSL 3-provider (provider:-kulcs vagy -tanúsítvány, CURLOPT_SSLENGINE) kell; az alkalmazás és a Guzzle nem tölt providert
+libcurl | CVE-2026-111878 | 2027-02-28 | nem használt: OpenSSL 3-provider (provider:-kulcs vagy -tanúsítvány, CURLOPT_SSLENGINE) kell; az alkalmazás és a Guzzle nem tölt providert
+libcurl | CVE-2026-111950 | 2027-02-28 | nem érhető el: ugyanahhoz a géphez és porthoz két séma kell (például https és wss); az alkalmazás minden külső szolgáltatást csak https-en ér el
+libcurl | CVE-2026-111481 | 2027-02-28 | nem használt: a curl sütitára (CURLOPT_COOKIEFILE, CURLOPT_COOKIEJAR); a Guzzle a sütiket maga kezeli, a nyers opciót el is utasítja
+libcurl | CVE-2026-111480 | 2027-02-28 | nem használt: az átvitel szüneteltetése a visszahívásból (CURL_WRITEFUNC_PAUSE, curl_easy_pause); az alkalmazás és a Guzzle nem szünetelteti

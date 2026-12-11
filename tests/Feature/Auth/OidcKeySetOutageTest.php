@@ -168,3 +168,27 @@ it('says on the status page when a key set refresh failed recently', function ()
 
     expect(app(HealthChecks::class)->oidc()->status)->toBe(CheckStatus::Warn);
 });
+
+it('does not warn on the status page when the key set is only older than an hour because nobody signed in since', function (): void {
+    outageExchange()->assertOk();
+    $this->travel(2)->hours();
+
+    expect(app(HealthChecks::class)->oidc()->status)->toBe(CheckStatus::Ok);
+});
+
+it('keeps saying a refresh failed after the 30-second back-off, until a refresh succeeds', function (): void {
+    outageExchange()->assertOk();
+    $this->travel(2)->hours();
+    $this->jwks = 'down';
+    $this->discovery = 'down';
+    outageExchange()->assertOk();
+    $this->travel(5)->minutes();
+
+    expect(app(HealthChecks::class)->oidc()->status)->toBe(CheckStatus::Warn);
+
+    $this->jwks = 'up';
+    $this->discovery = 'up';
+    outageExchange()->assertOk();
+
+    expect(app(HealthChecks::class)->oidc()->status)->toBe(CheckStatus::Ok);
+});

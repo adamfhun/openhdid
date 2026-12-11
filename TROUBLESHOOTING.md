@@ -353,12 +353,15 @@ Ha a felfedezés DNS-hibát ad: lásd a névfeloldás pontját fent. / On a DNS 
 
 Ha a szolgáltató nem érhető el, a céges belépés a kulcskészlet és a felfedezési dokumentum utolsó jó példányával
 megy tovább, a letöltéstől számított legfeljebb egy napig (a szolgáltatónál közben visszavont kulcs addig
-elfogadott); az Egyszeri bejelentkezés csempe sárga, a szolgáltatót kiesés alatt 30 másodpercenként legfeljebb
-egyszer kérdezi. Egy nap után a céges belépés elutasul, amíg a szolgáltató nem válaszol. / When the provider cannot
-be reached, company sign-in goes on with the last good key set and discovery document for up to a day after they
-were fetched (a key the provider revoked meanwhile is still accepted that long); the Single sign-on tile is yellow,
-and the provider is asked at most once every 30 seconds during the outage. After that day company sign-ins are
-refused until the provider answers again.
+elfogadott); az Egyszeri bejelentkezés csempe a sikertelen frissítéstől a következő sikeresig sárga, a szolgáltatót
+kiesés alatt 30 másodpercenként legfeljebb egyszer kérdezi. Egy nap után a céges belépés elutasul, amíg a szolgáltató
+nem válaszol. A kulcskészletet csak egy céges belépés frissíti: ha egy óránál régebbi, mert azóta senki nem lépett be,
+az nem hiba, és a csempe zöld marad. / When the provider cannot be reached, company sign-in goes on with the last good
+key set and discovery document for up to a day after they were fetched (a key the provider revoked meanwhile is still
+accepted that long); the Single sign-on tile is yellow from the failed refresh until the next successful one, and the
+provider is asked at most once every 30 seconds during the outage. After that day company sign-ins are refused until
+the provider answers again. Only a company sign-in refreshes the key set: one older than an hour because nobody
+signed in since is no fault, and the tile stays green.
 
 ```sh
 docker compose logs --since 1d --no-log-prefix web | grep 'using the last good copy'

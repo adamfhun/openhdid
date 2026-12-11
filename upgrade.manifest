@@ -454,3 +454,9 @@ release 1.17.0 date=2026-12-07 status=published rolling=yes downtime=db-restart 
   text UPGRADE-COMMAND en -- From 1.17.0 on ./install.sh upgrade leads the upgrade (plan, approval, checked backup, swap, migration, check, rollback); the env_file lines of compose.yaml come from variables, the worker, the sync-worker and the scheduler get a stop grace period.
 
 release 1.17.1 date=2026-12-08 status=published rolling=yes downtime=restart signout=none
+
+release 1.17.2 date=2026-12-11 status=published rolling=yes downtime=db-restart signout=none
+  image.db valkey
+  image.db valkey-sessions
+  sum compose.yaml 26a6fc9eb979f88db7c461a5d73890f9fcab41bbfa9e0a53c28169ef3eee41d1
+  sum profile-10k-infra.yaml 0139b1db302e66b57da3c0f3c259c29febb841e7fd791082bf9432e934e8efe4

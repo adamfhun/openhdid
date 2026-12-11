@@ -54,7 +54,7 @@ A régi telepítő még nem ismeri az `upgrade` parancsot: a cél telepítőjét
 kell letölteni, az aláírását és a lenyomatát ellenőrizni, és onnan a telepítés mappájára indítani:
 
 ```sh
-v=1.17.1
+v=1.17.2
 w=$(mktemp -d) && cd "$w"
 base=https://github.com/adamfhun/openhdid/releases/download/v$v
 curl -fsSL -O "$base/install.sh" -O "$base/SHA256SUMS" -O "$base/SHA256SUMS.sigstore.json"
@@ -79,7 +79,7 @@ alkalmazásgépes 10k-ban, az infra gépen és a Kubernetesen.
 ### 1. Előkészítés
 
 ```sh
-v=1.17.1
+v=1.17.2
 cd /opt/openhdid
 base=https://github.com/adamfhun/openhdid/releases/download/v$v
 ```
@@ -384,6 +384,13 @@ A vezetett frissítés ezeket a teendőket hajtja végre vagy kéri; kézi friss
 pontjai is érvényesek. A lista generált (`./install.sh upgrade doc --lang hu`), kézzel ne szerkessze.
 
 <!-- install.sh upgrade doc --lang hu -->
+#### 1.17.2 (2026-12-11)
+
+- Leállás: az adatbázis vagy a Valkey újraindul (rövid kiesés); a két alkalmazásgép gördülően frissíthető: igen
+- A(z) valkey image-e változik: a konténer újra létrejön
+- A(z) valkey-sessions image-e változik: a konténer újra létrejön
+- Migráció: 0
+
 #### 1.17.1 (2026-12-08)
 
 - Leállás: az alkalmazás újraindul (néhány másodperc); a két alkalmazásgép gördülően frissíthető: igen
@@ -736,7 +743,7 @@ The old installer does not know `upgrade` yet: download the target's installer t
 folder, check its signature and hash, and run it from there on the installation folder:
 
 ```sh
-v=1.17.1
+v=1.17.2
 w=$(mktemp -d) && cd "$w"
 base=https://github.com/adamfhun/openhdid/releases/download/v$v
 curl -fsSL -O "$base/install.sh" -O "$base/SHA256SUMS" -O "$base/SHA256SUMS.sigstore.json"
@@ -761,7 +768,7 @@ The steps below are the way without the guided upgrade: on every installation up
 ### 1. Preparation
 
 ```sh
-v=1.17.1
+v=1.17.2
 cd /opt/openhdid
 base=https://github.com/adamfhun/openhdid/releases/download/v$v
 ```
@@ -1064,6 +1071,13 @@ The guided upgrade carries out or asks for these items; in a manual upgrade the 
 releases apply as well. The list is generated (`./install.sh upgrade doc --lang en`); do not edit it by hand.
 
 <!-- install.sh upgrade doc --lang en -->
+#### 1.17.2 (2026-12-11)
+
+- Downtime: the database or Valkey restarts (a short outage); the two application hosts can upgrade one after the other: yes
+- The valkey image changes: the container is created again
+- The valkey-sessions image changes: the container is created again
+- Migrations: 0
+
 #### 1.17.1 (2026-12-08)
 
 - Downtime: the application restarts (a few seconds); the two application hosts can upgrade one after the other: yes

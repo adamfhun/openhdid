@@ -1370,7 +1370,8 @@ class HealthChecks
                 }
 
                 // Sign-ins on the last good key set while the provider cannot be reached (read from the cache only).
-                if ($enabled && $configured && ($keys = app(OidcClient::class)->keySetState($config)) !== null && ($keys['stale'] || $keys['failed'])) {
+                // Only a failed refresh counts: a copy merely older than an hour means nobody signed in since.
+                if ($enabled && $configured && ($keys = app(OidcClient::class)->keySetState($config)) !== null && $keys['failed']) {
                     $since = Carbon::createFromTimestamp($keys['fetched_at'], config('app.timezone'));
                     $state .= ' · '.__('the key set could not be refreshed since :time; sign-ins use the last good set until :until', [
                         'time' => $since->format(HuDate::DATETIME),

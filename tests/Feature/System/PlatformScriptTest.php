@@ -706,3 +706,33 @@ it('waives a helper image finding only by its id and exact path or exact package
     // The evidence names the gosu binary it was made for; the preflight compares it with the pinned image.
     expect($waivers)->toMatch('/^# felülvizsgált gosu: \d+(\.\d+)+ \(go\d+(\.\d+)+\)$/m');
 });
+
+/**
+ * An ARG of the sandbox's Dockerfile, as platform.sh left it.
+ *
+ * @param  array{here: string}  $sandbox
+ */
+function platformScriptArg(array $sandbox, string $name): string
+{
+    preg_match('/^ARG '.$name.'=(\S+)$/m', (string) file_get_contents($sandbox['here'].'/repo/Dockerfile'), $match);
+
+    return $match[1] ?? '';
+}
+
+it('keeps libcurl on the last release with NTLM when curl.se offers one without it', function (): void {
+    // curl removed NTLM in 8.24.0 (docs/DEPRECATE.md); the EWS mail transport signs in with it.
+    $sandbox = platformScriptSandbox();
+    $pinned = platformScriptArg($sandbox, 'CURL_VERSION');
+    platformScriptFeeds($sandbox, ['https://curl.se/info' => "Version: 8.24.0\n"]);
+
+    $check = platformScriptRun($sandbox, 'check');
+    $apply = platformScriptRun($sandbox, 'apply');
+    $calls = (string) @file_get_contents($sandbox['root'].'/calls');
+
+    expect($pinned)->toBe('8.23.0')
+        ->and($check->exitCode())->toBe(0, $check->output().$check->errorOutput())
+        ->and($check->output())->toMatch('/libcurl\s+8\.23\.0\s+naprakész .*8\.24\.0.*NTLM/u')
+        ->and($apply->exitCode())->toBe(0, $apply->output().$apply->errorOutput())
+        ->and(platformScriptArg($sandbox, 'CURL_VERSION'))->toBe('8.23.0')
+        ->and($calls)->not->toContain('curl-8.24.0');
+});

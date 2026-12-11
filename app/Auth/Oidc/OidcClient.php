@@ -380,10 +380,12 @@ class OidcClient
     /**
      * What the status page tells about a provider's key set, read from the
      * cache only (no request): when the last good copy was fetched, and
-     * whether a download failed in the last moments. Null before any
-     * sign-in fetched one.
+     * whether the last download of the key set or the discovery document
+     * failed (until a later one succeeds). A copy older than an hour is not
+     * a failure by itself: only a sign-in refreshes it, so it ages whenever
+     * nobody signs in. Null before any sign-in fetched one.
      *
-     * @return array{fetched_at: int, stale: bool, failed: bool}|null
+     * @return array{fetched_at: int, failed: bool}|null
      */
     public function keySetState(OidcProviderConfig $config): ?array
     {
@@ -397,8 +399,7 @@ class OidcClient
 
         return [
             'fetched_at' => (int) $envelope['fetched_at'],
-            'stale' => now()->getTimestamp() - (int) $envelope['fetched_at'] >= self::FRESH_SECONDS,
-            'failed' => $this->cache->has($this->failureKey('jwks', $uri)) || $this->cache->has($this->failureKey('discovery', $config->discoveryUrl)),
+            'failed' => $this->cache->has($this->lastFailureKey('jwks', $uri)) || $this->cache->has($this->lastFailureKey('discovery', $config->discoveryUrl)),
         ];
     }
 
@@ -521,18 +522,22 @@ class OidcClient
         }
 
         $this->cache->put($this->envelopeKey($kind, $uri), ['document' => $document, 'fetched_at' => now()->getTimestamp()], self::KEEP_SECONDS);
+        $this->cache->forget($this->lastFailureKey($kind, $uri));
 
         return $document;
     }
 
     /**
-     * Marks the failure for the back-off; the first one of a window is
-     * logged when a last good copy is served instead.
+     * Marks the failure for the back-off and, until a download succeeds, for
+     * the status page; the first one of a window is logged when a last good
+     * copy is served instead.
      *
      * @param  array{document: array<string, mixed>, fetched_at: int}|null  $fallback
      */
     private function noteFailure(string $kind, string $uri, ?array $fallback): void
     {
+        $this->cache->put($this->lastFailureKey($kind, $uri), now()->getTimestamp(), self::KEEP_SECONDS);
+
         if ($this->cache->add($this->failureKey($kind, $uri), now()->getTimestamp(), self::FAILURE_BACKOFF_SECONDS) && $fallback !== null) {
             Log::warning('OIDC '.$kind.' refresh failed; using the last good copy', ['uri' => $uri, 'fetched_at' => date(DATE_ATOM, (int) $fallback['fetched_at'])]);
         }
@@ -546,6 +551,12 @@ class OidcClient
     private function failureKey(string $kind, string $uri): string
     {
         return Installation::key('oidc.'.$kind.'.failed.'.md5($uri));
+    }
+
+    /** The last download failed, and none succeeded since: kept as long as a last good copy may be. */
+    private function lastFailureKey(string $kind, string $uri): string
+    {
+        return Installation::key('oidc.'.$kind.'.refresh_failed.'.md5($uri));
     }
 
     /**
