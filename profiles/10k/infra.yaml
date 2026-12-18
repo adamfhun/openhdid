@@ -35,7 +35,7 @@ x-logging: &logging
 
 services:
   mariadb:
-    image: mariadb:12.3.4@sha256:627879448e584e4483ca080e2278c504e222324a745185b4e313a4e9a5ae3bba
+    image: mariadb:12.3.4@sha256:b34e1f2b9d369e43e98f3345357ad009bbbe05ccba97c83f1ee616b6f614d021
     restart: unless-stopped
     # LOAD DATA LOCAL off on the server too: a restored dump (or any client) cannot make the server
     # read a file of the client's host. A command, not configs.content: a changed command makes a

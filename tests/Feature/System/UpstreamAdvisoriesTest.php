@@ -6,10 +6,11 @@ use Illuminate\Support\Facades\Process;
 
 /**
  * The components of the image that no package manager knows, and that Trivy therefore cannot see:
- * the source-built nginx, the libcurl PHP loads, PHP itself, phpredis and headers-more (F18, TEL-5).
+ * the source-built nginx, PHP itself, phpredis and headers-more (F18, TEL-5). libcurl is Alpine's own
+ * package since 1.17.3 (the EWS Windows sign-in is the application's own NTLMv2), so Trivy sees it.
  *
  * - .github/scripts/upstream-advisories.sh compares their versions with the vendors' advisories
- *   (nginx.org, curl.se, php.net, the GitHub advisories of phpredis and headers-more); a waiver needs a
+ *   (nginx.org, php.net, the GitHub advisories of phpredis and headers-more); a waiver needs a
  *   reason and a review date in the public upstream-advisories.exceptions file.
  * - The preflight runs it in the dependency step and stops the release; the weekly security-scan.yml
  *   runs it with the versions read from the latest image and audits the release tag's lock files,
@@ -102,27 +103,6 @@ function upstreamAdvisoriesNginxPage(array $advisories): string
 }
 
 /**
- * One entry of curl.se/docs/vuln.json (OSV).
- *
- * @param  list<array<string, string>>  $events
- * @return array<string, mixed>
- */
-function upstreamAdvisoriesCurl(string $cve, array $events, string $affects = 'both', string $summary = 'test overflow in libcurl'): array
-{
-    return [
-        'schema_version' => '1.5.0',
-        'id' => 'CURL-'.$cve,
-        'aliases' => [$cve],
-        'summary' => $summary,
-        'database_specific' => ['package' => 'curl', 'affects' => $affects, 'www' => "https://curl.se/docs/{$cve}.html", 'severity' => 'Medium'],
-        'affected' => [[
-            'ranges' => [['type' => 'SEMVER', 'events' => $events], ['type' => 'GIT', 'repo' => 'https://github.com/curl/curl.git', 'events' => [['introduced' => 'abc'], ['fixed' => 'def']]]],
-            'versions' => ['8.0.0'],
-        ]],
-    ];
-}
-
-/**
  * A GitHub repository security advisory (GET /repos/{owner}/{repo}/security-advisories).
  *
  * @return array<string, mixed>
@@ -166,7 +146,7 @@ function upstreamAdvisoriesPhp(array $releases): string
 /**
  * Fixture feeds that hold old advisories only, with any feed replaced, and a fake GitHub API command.
  *
- * @param  array{nginx?: string, curl?: string, php?: string, phpredis?: string, headers-more?: string}  $feeds  raw bodies
+ * @param  array{nginx?: string, php?: string, phpredis?: string, headers-more?: string}  $feeds  raw bodies
  * @return array{dir: string}
  */
 function upstreamAdvisoriesSandbox(array $feeds = []): array
@@ -177,7 +157,6 @@ function upstreamAdvisoriesSandbox(array $feeds = []): array
 
     $bodies = [
         'nginx.html' => $feeds['nginx'] ?? upstreamAdvisoriesNginxPage([upstreamAdvisoriesNginx('CVE-2099-1000', '1.25.0-1.29.6', '1.29.7+, 1.28.3+')]),
-        'vuln.json' => $feeds['curl'] ?? (string) json_encode([upstreamAdvisoriesCurl('CVE-2099-0000', [['introduced' => '7.1'], ['fixed' => '8.0.0']])]),
         'php.json' => $feeds['php'] ?? upstreamAdvisoriesPhp(['8.5.13' => [], '8.5.12' => ['security'], '8.5.11' => ['security']]),
         'gh-phpredis_phpredis.json' => $feeds['phpredis'] ?? '[]',
         'gh-openresty_headers-more-nginx-module.json' => $feeds['headers-more'] ?? '[]',
@@ -230,7 +209,6 @@ function upstreamAdvisoriesRun(array $sandbox, array $arguments, ?string $except
     return Process::path($sandbox['dir'])
         ->env([
             'ADVISORY_NGINX_URL' => 'file://'.$sandbox['dir'].'/nginx.html',
-            'ADVISORY_CURL_URL' => 'file://'.$sandbox['dir'].'/vuln.json',
             'ADVISORY_PHP_URL' => 'file://'.$sandbox['dir'].'/php.json',
             'ADVISORY_GH' => $sandbox['dir'].'/gh',
             'TMPDIR' => $sandbox['dir'],
@@ -254,7 +232,7 @@ function upstreamAdvisoriesReviewDate(int $days): string
     return now('UTC')->addDays($days)->format('Y-m-d');
 }
 
-it('checks the source-built nginx, PHP, libcurl and phpredis of the latest image against the upstream advisories every week', function (): void {
+it('checks the source-built nginx, PHP and phpredis of the latest image against the upstream advisories every week', function (): void {
     $scan = upstreamAdvisoriesRelease('.github/workflows/security-scan.yml');
     $job = upstreamAdvisoriesJob($scan, 'upstream');
 
@@ -265,7 +243,7 @@ it('checks the source-built nginx, PHP, libcurl and phpredis of the latest image
     // The versions come from the latest image itself: what runs, not what a file says.
     expect($job)->toContain('"$IMAGE" version')
         ->and($job)->toContain('PHP_VERSION')
-        ->and($job)->toContain('curl_version()["version"]')
+        ->and($job)->not->toContain('curl_version()')
         ->and($job)->toContain('phpversion("redis")')
         ->and($job)->toContain('nginx "$IMAGE" -V')
         ->and($job)->toContain('headers-more-nginx-module-');
@@ -273,7 +251,7 @@ it('checks the source-built nginx, PHP, libcurl and phpredis of the latest image
     // The release tag of that image is checked out, and the script and the waivers come from it.
     expect($job)->toContain('ref: v${{ steps.image.outputs.release }}')
         ->and($job)->toContain('persist-credentials: false')
-        ->and($job)->toContain('bash .github/scripts/upstream-advisories.sh "nginx=$NGINX" "libcurl=$LIBCURL" "php=$PHP" "phpredis=$PHPREDIS" "headers-more=$HEADERS_MORE"')
+        ->and($job)->toContain('bash .github/scripts/upstream-advisories.sh "nginx=$NGINX" "php=$PHP" "phpredis=$PHPREDIS" "headers-more=$HEADERS_MORE"')
         ->and($job)->toContain('GH_TOKEN: ${{ github.token }}');
 
     // The checks after the checkout run even when an earlier one fails, so one alert shows every finding.
@@ -295,10 +273,6 @@ it('flags a pinned version inside a fixed upstream advisory range and passes a f
         ->and($passed->output())->not->toContain('ÉRINTETT')
         ->and($passed->output())->toContain("{$component} {$fixed}");
 })->with([
-    'libcurl (curl.se OSV feed)' => ['libcurl', ['curl' => (string) json_encode([
-        upstreamAdvisoriesCurl('CVE-2099-0001', [['introduced' => '8.0.0'], ['fixed' => '8.24.0']]),
-        upstreamAdvisoriesCurl('CVE-2099-0000', [['introduced' => '7.1'], ['fixed' => '8.0.0']]),
-    ])], '8.23.0', '8.24.0', 'CVE-2099-0001'],
     'nginx (nginx.org advisories page)' => ['nginx', ['nginx' => upstreamAdvisoriesNginxPage([
         upstreamAdvisoriesNginx('CVE-2099-1001', '1.31.2-1.31.8, 1.30.0-1.30.7', '1.31.9+, 1.30.8+'),
         upstreamAdvisoriesNginx('CVE-2099-1000', '1.25.0-1.29.6', '1.29.7+, 1.28.3+'),
@@ -351,7 +325,6 @@ it('asks GitHub only for published advisories and ignores withdrawn ones', funct
 
 it('skips the advisories that cannot apply to the image and says why', function (): void {
     $sandbox = upstreamAdvisoriesSandbox([
-        'curl' => (string) json_encode([upstreamAdvisoriesCurl('CVE-2099-0002', [['introduced' => '7.0.0'], ['fixed' => '8.25.0']], 'tool', 'command line tool only')]),
         'nginx' => upstreamAdvisoriesNginxPage([
             // As the page writes it since November 2026, without the "Severity: none" it had before.
             upstreamAdvisoriesNginx('CVE-2009-4487', 'all', 'none', null, 'An error log data are not sanitized'),
@@ -360,11 +333,10 @@ it('skips the advisories that cannot apply to the image and says why', function 
         ]),
     ]);
 
-    $result = upstreamAdvisoriesRun($sandbox, ['libcurl=8.23.0', 'nginx=1.31.8']);
+    $result = upstreamAdvisoriesRun($sandbox, ['nginx=1.31.8']);
 
     expect($result->exitCode())->toBe(0, $result->output().$result->errorOutput())
         ->and($result->output())->not->toContain('ÉRINTETT')
-        ->and($result->output())->toMatch('/KIHAGYVA\s+libcurl 8\.23\.0\s+CVE-2099-0002\b.*curl parancssori eszköz/u')
         ->and($result->output())->toMatch('/KIHAGYVA\s+nginx 1\.31\.8\s+CVE-2009-4487\b.*Severity: none/u')
         ->and($result->output())->toMatch('/KIHAGYVA\s+nginx 1\.31\.8\s+CVE-2099-1008\b.*Severity: none/u')
         ->and($result->output())->toMatch('/KIHAGYVA\s+nginx 1\.31\.8\s+CVE-2099-1002\b.*Windows/u');
@@ -403,9 +375,6 @@ it('fails loudly when an advisory feed changes its format or cannot be read', fu
         ->and($result->errorOutput())->toContain($component)
         ->and($result->output())->not->toContain('Nincs érintett');
 })->with([
-    'curl: an object instead of the OSV list' => ['libcurl', ['curl' => '{"vulnerabilities": []}'], '8.23.0'],
-    'curl: an entry without a version range' => ['libcurl', ['curl' => (string) json_encode([['id' => 'CURL-CVE-2099-0003', 'aliases' => ['CVE-2099-0003'], 'affected' => [['ranges' => [['type' => 'GIT', 'events' => [['introduced' => 'abc']]]]]]]])], '8.23.0'],
-    'curl: an unknown range event' => ['libcurl', ['curl' => (string) json_encode([upstreamAdvisoriesCurl('CVE-2099-0004', [['introduced' => '8.0.0'], ['patched' => '8.24.0']])])], '8.23.0'],
     'nginx: a page without advisories' => ['nginx', ['nginx' => '<html><body><ul><li>moved</li></ul></body></html>'], '1.31.8'],
     'nginx: an unreadable vulnerable range' => ['nginx', ['nginx' => upstreamAdvisoriesNginxPage([upstreamAdvisoriesNginx('CVE-2099-1003', 'since 1.25', '1.31.9+')])], '1.31.8'],
     'nginx: an advisory without a vulnerable line' => ['nginx', ['nginx' => upstreamAdvisoriesNginxPage([str_replace('<br>Vulnerable: 1.0.0-1.31.8', '', upstreamAdvisoriesNginx('CVE-2099-1004', '1.0.0-1.31.8', '1.31.9+'))])], '1.31.8'],
@@ -427,15 +396,15 @@ it('fails loudly when an advisory feed changes its format or cannot be read', fu
     'GitHub: an object instead of the advisory list' => ['phpredis', ['phpredis' => '{"message":"Not Found"}'], '6.3.0'],
     'GitHub: an unreadable version range' => ['phpredis', ['phpredis' => (string) json_encode([upstreamAdvisoriesGitHub('CVE-2099-2004', '~6.3')])], '6.3.0'],
     'GitHub: the API call fails' => ['phpredis', ['unreachable' => 'gh-phpredis_phpredis.json'], '6.3.0'],
-    'curl: the feed cannot be downloaded' => ['libcurl', ['unreachable' => 'vuln.json'], '8.23.0'],
+    'nginx: the page cannot be downloaded' => ['nginx', ['unreachable' => 'nginx.html'], '1.31.8'],
 ]);
 
 it('refuses an advisory exception without a reason or past its review date', function (string $line, string $problem): void {
     $sandbox = upstreamAdvisoriesSandbox();
     $line = str_replace('{soon}', upstreamAdvisoriesReviewDate(30), $line);
 
-    $result = upstreamAdvisoriesRun($sandbox, ['libcurl=8.23.0'], upstreamAdvisoriesExceptions([
-        'libcurl | CVE-2099-0005 | '.upstreamAdvisoriesReviewDate(30).' | kikapcsolva: --disable-ftp (a teszt kivétele)',
+    $result = upstreamAdvisoriesRun($sandbox, ['nginx=1.31.8'], upstreamAdvisoriesExceptions([
+        'nginx | CVE-2099-0005 | '.upstreamAdvisoriesReviewDate(30).' | nincs befordítva: --without-http_ssi_module (a teszt kivétele)',
         $line,
     ]));
 
@@ -445,37 +414,36 @@ it('refuses an advisory exception without a reason or past its review date', fun
         ->and($result->errorOutput())->toContain($problem)
         ->and($result->errorOutput())->not->toContain('exceptions:3');
 })->with([
-    'no reason' => ['libcurl | CVE-2099-0001 | {soon} |', 'indoklás'],
-    'no reason column at all' => ['libcurl | CVE-2099-0001 | {soon}', 'indoklás'],
-    'a review date in the past' => ['libcurl | CVE-2099-0001 | 2020-01-01 | kikapcsolva: --disable-ftp', 'lejárt'],
-    'a review date more than a year ahead' => ['libcurl | CVE-2099-0001 | 2999-12-31 | kikapcsolva: --disable-ftp', 'egy év'],
-    'a date that is no date' => ['libcurl | CVE-2099-0001 | jövőre | kikapcsolva: --disable-ftp', 'dátum'],
-    'an unknown component' => ['curl-cli | CVE-2099-0001 | {soon} | kikapcsolva: --disable-ftp', 'komponens'],
-    'the same advisory twice' => ['libcurl | cve-2099-0005 | {soon} | kikapcsolva: --disable-ftp, ugyanaz még egyszer', 'kétszer'],
+    'no reason' => ['nginx | CVE-2099-0001 | {soon} |', 'indoklás'],
+    'no reason column at all' => ['nginx | CVE-2099-0001 | {soon}', 'indoklás'],
+    'a review date in the past' => ['nginx | CVE-2099-0001 | 2020-01-01 | nincs befordítva: --without-http_ssi_module', 'lejárt'],
+    'a review date more than a year ahead' => ['nginx | CVE-2099-0001 | 2999-12-31 | nincs befordítva: --without-http_ssi_module', 'egy év'],
+    'a date that is no date' => ['nginx | CVE-2099-0001 | jövőre | nincs befordítva: --without-http_ssi_module', 'dátum'],
+    // libcurl is no component since 1.17.3: an exception for it is a mistake, not a silent no-op.
+    'an unknown component' => ['libcurl | CVE-2099-0001 | {soon} | kikapcsolva: --disable-ftp', 'komponens'],
+    'the same advisory twice' => ['nginx | cve-2099-0005 | {soon} | nincs befordítva: --without-http_ssi_module, még egyszer', 'kétszer'],
 ]);
 
 it('lists the advisories it waived together with their reasons', function (): void {
-    $sandbox = upstreamAdvisoriesSandbox(['curl' => (string) json_encode([
-        upstreamAdvisoriesCurl('CVE-2099-0006', [['introduced' => '8.0.0'], ['fixed' => '8.24.0']], 'lib', 'FTP state machine overflow'),
+    $sandbox = upstreamAdvisoriesSandbox(['nginx' => upstreamAdvisoriesNginxPage([
+        upstreamAdvisoriesNginx('CVE-2099-0006', '1.31.0-1.31.8', '1.31.9+', null, 'Memory disclosure in the SSI module'),
     ])]);
     $review = upstreamAdvisoriesReviewDate(30);
+    $exceptions = upstreamAdvisoriesExceptions([
+        "nginx | cve-2099-0006 | {$review} | nincs befordítva: --without-http_ssi_module (Dockerfile)",
+        "phpredis | CVE-2099-1999 | {$review} | nem érhető el: a teszt kivétele egy nem vizsgált komponensre",
+    ]);
 
-    $result = upstreamAdvisoriesRun($sandbox, ['libcurl=8.23.0'], upstreamAdvisoriesExceptions([
-        "libcurl | CURL-CVE-2099-0006 | {$review} | kikapcsolva: --disable-ftp, az image libcurl-je FTP nélkül épül",
-        "nginx | CVE-2099-1999 | {$review} | nincs befordítva: --without-http_ssi_module",
-    ]));
+    $result = upstreamAdvisoriesRun($sandbox, ['nginx=1.31.8'], $exceptions);
 
-    // The waiver matches the feed's own id as well as its CVE alias, and an unused one is pointed out.
+    // The waiver matches whatever case the file writes, and one for a component not checked is not named.
     expect($result->exitCode())->toBe(0, $result->output().$result->errorOutput())
         ->and($result->output())->not->toContain('ÉRINTETT')
-        ->and($result->output())->toMatch('/KIVÉTEL\s+libcurl 8\.23\.0\s+CVE-2099-0006\b.*kikapcsolva: --disable-ftp, az image libcurl-je FTP nélkül épül.*'.preg_quote($review, '/').'/u')
+        ->and($result->output())->toMatch('/KIVÉTEL\s+nginx 1\.31\.8\s+CVE-2099-0006\b.*nincs befordítva: --without-http_ssi_module \(Dockerfile\).*'.preg_quote($review, '/').'/u')
         ->and($result->output())->toContain('exceptions:3')
         ->and($result->output())->not->toContain('CVE-2099-1999');
 
-    $all = upstreamAdvisoriesRun($sandbox, ['libcurl=8.23.0', 'nginx=1.31.8'], upstreamAdvisoriesExceptions([
-        "libcurl | CVE-2099-0006 | {$review} | kikapcsolva: --disable-ftp, az image libcurl-je FTP nélkül épül",
-        "nginx | CVE-2099-1999 | {$review} | nincs befordítva: --without-http_ssi_module",
-    ]));
+    $all = upstreamAdvisoriesRun($sandbox, ['nginx=1.31.8', 'phpredis=6.3.0'], $exceptions);
 
     expect($all->exitCode())->toBe(0, $all->output().$all->errorOutput())
         ->and($all->output())->toMatch('/nem használt kivétel.*exceptions:4.*CVE-2099-1999/u');
@@ -491,12 +459,12 @@ it('reads the pinned versions from the Dockerfile and accepts the exceptions it 
     preg_match('/^php:(\d+\.\d+\.\d+)-/', $arg('PHP_IMAGE'), $php);
     $versions = [
         'nginx' => $arg('NGINX_VERSION'),
-        'libcurl' => $arg('CURL_VERSION'),
         'php' => $php[1] ?? '',
         'phpredis' => $arg('PHPREDIS_VERSION'),
         'headers-more' => $arg('HEADERS_MORE_VERSION'),
     ];
-    expect(array_filter($versions))->toHaveCount(5);
+    expect(array_filter($versions))->toHaveCount(4)
+        ->and($dockerfile)->not->toContain('CURL_VERSION');
 
     $sandbox = upstreamAdvisoriesSandbox(['php' => upstreamAdvisoriesPhp([$versions['php'] => ['security']])]);
     $result = upstreamAdvisoriesRun($sandbox, ['--dockerfile', (string) upstreamAdvisoriesPath('Dockerfile')]);

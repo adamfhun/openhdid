@@ -14,7 +14,11 @@ use Illuminate\Support\Facades\Process;
  *   is a change of its own; an unreachable registry never leaves an empty digest behind (F55).
  * - The bundled MariaDB and Valkey images are scanned in the preflight and every week (F55, TEL-5). A
  *   finding that no publisher rebuild removes is waived for these scans alone, by its id and exact path,
- *   with a reason and a review date at most a year ahead; the image of OpenHDID is never waived.
+ *   with a reason and a review date at most a year ahead.
+ * - The image of OpenHDID is scanned without waivers. The release gates alone (the preflight, release.yml)
+ *   read its own public waiver file while it exists: a fixed Alpine package published for one
+ *   architecture only, for code the image does not contain, by exact package version, with a reason and
+ *   a review date at most 45 days ahead; the weekly scan never reads it (owner decision, 2026-12-18).
  *
  * platform.sh runs in a throwaway copy of deploy/openhdid with a fake docker and curl in front of PATH:
  * the fake curl serves every version feed with the versions pinned now, so only digests differ, and
@@ -178,13 +182,13 @@ function platformScriptSandbox(): array
 
     $feeds = [
         'https://endoflife.date/api/php.json' => json_encode([['cycle' => $branch($phpVersion), 'latest' => $phpVersion]]),
+        'https://www.php.net/releases/index.php?json&max=100&version='.$branch($phpVersion) => json_encode([$phpVersion => ['date' => '01 Jan 2000', 'tags' => ['security']]]),
         'https://endoflife.date/api/alpine-linux.json' => json_encode([['cycle' => $alpine, 'eol' => '2999-12-31']]),
         'https://endoflife.date/api/nodejs.json' => json_encode([['cycle' => explode('.', $node[1] ?? '')[0], 'lts' => '2000-01-01', 'eol' => '2999-12-31', 'latest' => $node[1] ?? '']]),
         'https://api.github.com/repos/composer/composer/releases/latest' => json_encode(['tag_name' => $composer[1] ?? '']),
         'https://nginx.org/en/download.html' => '<a href="/download/nginx-'.$arg('NGINX_VERSION').'.tar.gz">nginx-'.$arg('NGINX_VERSION').'</a>',
         'https://api.github.com/repos/openresty/headers-more-nginx-module/tags?per_page=20' => json_encode([['name' => 'v'.$arg('HEADERS_MORE_VERSION')]]),
         'https://api.github.com/repos/phpredis/phpredis/releases/latest' => json_encode(['tag_name' => $arg('PHPREDIS_VERSION')]),
-        'https://curl.se/info' => 'Version: '.$arg('CURL_VERSION')."\n",
         'https://endoflife.date/api/mariadb.json' => json_encode([['cycle' => $branch($maria), 'latest' => $maria, 'lts' => true, 'releaseDate' => '2000-01-01']]),
         "https://hub.docker.com/v2/repositories/valkey/valkey/tags?page_size=100&name=-alpine{$alpine}" => json_encode(['results' => [['name' => $valkey]]]),
         'https://api.github.com/repos/gitleaks/gitleaks/releases/latest' => $release($tagOf('ghcr.io/gitleaks/gitleaks')),
@@ -484,19 +488,15 @@ it('pins a new nginx source only after a pinned key signed it, and writes nothin
     'no pinned key signed it' => [false],
 ]);
 
-it('verifies the curl source against the pinned signing key alone at build time', function (): void {
+it('builds no libcurl of its own: PHP loads the Alpine package, and NTLM is the EWS transport\'s own', function (): void {
     $dockerfile = platformScriptRelease('Dockerfile');
-    preg_match('/^FROM \S+ AS libcurl$(.*?)^FROM /ms', $dockerfile, $stage);
-    $libcurl = $stage[1] ?? '';
 
-    expect($libcurl)->toContain('gpg --batch --export "${CURL_PGP_FINGERPRINT}" > pinned.gpg')
-        ->and($libcurl)->toContain('gpgv --keyring ./pinned.gpg curl.tar.xz.asc curl.tar.xz')
-        // A short key id or an empty value would export other keys too (or every key).
-        ->and($libcurl)->toContain('${#CURL_PGP_FINGERPRINT}" -eq 40')
-        ->and($libcurl)->not->toMatch('/gpg\s+(?:--\S+\s+)*--verify\b/');
-
-    preg_match('/^ARG CURL_PGP_FINGERPRINT=(\S+)$/m', $dockerfile, $fingerprint);
-    expect($fingerprint[1] ?? '')->toMatch('/^[0-9A-F]{40}$/');
+    // curl 8.24 removed NTLM; the EWS Windows sign-in is our own NTLMv2 (MD4 and HMAC-MD5 from PHP's
+    // hash extension), so the image needs neither a libcurl built from source nor its signing key.
+    expect($dockerfile)->not->toMatch('/^FROM \S+ AS libcurl$/m')
+        ->and($dockerfile)->not->toContain('CURL_')
+        ->and($dockerfile)->not->toContain('/usr/local/lib/libcurl')
+        ->and($dockerfile)->toContain('in_array("md4", hash_algos(), true)');
 });
 
 it('upgrades the Alpine packages again in every release, never from a layer cached by an earlier one', function (): void {
@@ -530,7 +530,7 @@ it('keeps pipes into an early-exiting grep or head out of platform.sh', function
     expect(preg_match_all('/\|\s*(?:grep\s+(?:-[a-zA-Z]*q|--quiet)|head\b)/', $platform))->toBe(0);
 });
 
-it('lets platform.sh pin a new curl or nginx source only when a pinned key signed it', function (): void {
+it('lets platform.sh pin a new nginx source only when a pinned key signed it', function (): void {
     $platform = platformScriptMain('deploy/openhdid/platform.sh');
     preg_match('/^NGINX_PGP_FINGERPRINTS=\(([^)]*)\)$/m', $platform, $nginx);
     $fingerprints = preg_split('/\s+/', trim($nginx[1] ?? ''), -1, PREG_SPLIT_NO_EMPTY) ?: [];
@@ -541,7 +541,7 @@ it('lets platform.sh pin a new curl or nginx source only when a pinned key signe
     }
 
     expect($platform)->toContain('pgp_verify "$work" nginx.tar.gz "${NGINX_PGP_FINGERPRINTS[@]}"')
-        ->and($platform)->toContain('pgp_verify "$work" curl.tar.xz "$(arg CURL_PGP_FINGERPRINT)"')
+        ->and($platform)->not->toContain('CURL_')
         ->and($platform)->toContain('gpg --batch --export "$fingerprint"')
         ->and($platform)->toContain('gpgv --keyring "$GNUPGHOME/pinned.gpg" "$file.asc" "$file"')
         // The whole downloaded key file never decides: no gpg --verify anywhere.
@@ -587,21 +587,35 @@ it('scans the bundled MariaDB and Valkey images in the preflight, without stoppi
         ->and($seven)->toContain('--ignorefile /waivers.yaml --exit-code 5');
     $imageScan = substr($seven, 0, (int) strpos($seven, 'helper_waivers='));
     expect($imageScan)->toContain('--input /image.tar')
-        ->and($imageScan)->not->toMatch('/ignorefile|trivyignore|waivers/i')
+        ->and($imageScan)->not->toContain('helper-images.trivyignore')
+        ->and($imageScan)->not->toContain('$helper_waivers')
         ->and(substr_count($preflight, '--ignorefile'))->toBe(substr_count($seven, '--ignorefile'));
 
+    // The image of OpenHDID reads its own waiver file alone, and only while the file exists.
+    expect($imageScan)->toContain('image_waivers=.github/scripts/openhdid-image.trivyignore.yaml')
+        ->and($imageScan)->toContain("if [[ -f \$image_waivers ]]; then\n    check_waivers \"\$image_waivers\" || fail")
+        ->and($imageScan)->toContain('    probe_waivers "$image_waivers"'."\n")
+        ->and($imageScan)->toContain('image_waiver_mount=(-v "$PWD/$image_waivers":/waivers.yaml:ro)')
+        ->and($imageScan)->toContain('image_waiver_flags=(--ignorefile /waivers.yaml --show-suppressed)')
+        ->and($imageScan)->toContain('-v openhdid-trivy-cache:/root/.cache ${image_waiver_mount[@]+"${image_waiver_mount[@]}"} "$TRIVY_IMAGE" image --input /image.tar')
+        ->and($imageScan)->toContain('--ignore-unfixed ${image_waiver_flags[@]+"${image_waiver_flags[@]}"} --exit-code 1')
+        // Two mounts of a waiver file before the helper images: the parse probe's and the image's own.
+        ->and(substr_count($imageScan, ':/waivers.yaml:ro'))->toBe(2)
+        ->and(strpos($imageScan, 'probe_waivers "$image_waivers"'))->toBeLessThan((int) strpos($imageScan, 'docker buildx build'));
+
     // Before the scans: the dates, a parse by the pinned Trivy itself, and the gosu the evidence was made for.
-    expect($seven)->toContain('check_helper_waivers "$helper_waivers" || fail')
-        ->and($seven)->toContain('docker run --rm --network none -v "$PWD/$helper_waivers":/waivers.yaml:ro -v "$waiver_probe":/scan:ro "$TRIVY_IMAGE" fs --scanners secret')
+    expect($seven)->toContain('check_waivers "$helper_waivers" || fail')
+        ->and($seven)->toContain('probe_waivers "$helper_waivers"')
+        ->and($seven)->toContain('docker run --rm --network none -v "$PWD/$file":/waivers.yaml:ro -v "$probe":/scan:ro "$TRIVY_IMAGE" fs --scanners secret')
         ->and($seven)->toContain("reviewed_gosu=\$(sed -n 's/^# felülvizsgált gosu: //p' \"\$helper_waivers\")")
         ->and($seven)->toContain('shipped_gosu=$(docker run --rm --entrypoint gosu "$ref" --version </dev/null) || fail')
         ->and($seven)->toContain('[[ -n $reviewed_gosu && $shipped_gosu == "$reviewed_gosu" ]]')
-        ->and(strpos($seven, 'check_helper_waivers "$helper_waivers"'))->toBeLessThan((int) strpos($seven, 'for ref in $helper_images; do'."\n".'    status=0'));
+        ->and(strpos($seven, 'check_waivers "$helper_waivers"'))->toBeLessThan((int) strpos($seven, 'for ref in $helper_images; do'."\n".'    status=0'));
 });
 
 it('stops the preflight on an expired, far, malformed or missing waiver date', function (string $date, bool $accepted): void {
     $preflight = platformScriptMain('deploy/openhdid/preflight.sh');
-    preg_match('/^check_helper_waivers\(\) \{\n.*?^\}\n/ms', $preflight, $function);
+    preg_match('/^check_waivers\(\) \{\n.*?^\}\n/ms', $preflight, $function);
     expect($function)->not->toBe([]);
 
     $folder = sys_get_temp_dir().'/openhdid-waivers-'.bin2hex(random_bytes(6));
@@ -610,7 +624,7 @@ it('stops the preflight on an expired, far, malformed or missing waiver date', f
     file_put_contents($folder.'/waivers.yaml', "# fejléc\nvulnerabilities:\n".$entry.($date === '' ? '' : "    expired_at: {$date}\n"));
 
     try {
-        $result = Process::path($folder)->run(['bash', '-c', $function[0].'check_helper_waivers waivers.yaml']);
+        $result = Process::path($folder)->run(['bash', '-c', $function[0].'check_waivers waivers.yaml']);
     } finally {
         File::deleteDirectory($folder);
     }
@@ -662,27 +676,77 @@ it('scans the bundled MariaDB and Valkey images of the latest release every week
         ->and(substr_count($scan, '--ignorefile'))->toBe(1);
 });
 
-it('never waives a finding in the release gate of the OpenHDID image', function (): void {
+it('waives a finding in the release gate of the OpenHDID image only through its own waiver file', function (): void {
     $release = platformScriptRelease('.github/workflows/release.yml');
     preg_match('/^      - name: Vulnerability and secret scan.*?(?=^      - )/ms', $release, $gate);
+    $gate = $gate[0] ?? '';
 
-    expect($gate[0] ?? '')->toContain('--scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1')
-        ->and($release)->not->toMatch('/ignorefile|trivyignore|waivers/i');
+    expect($gate)->toContain("if [ -f \"\$WAIVERS\" ]; then\n            mount=(-v \"\$PWD/\$WAIVERS:/waivers.yaml:ro\")\n            flags=(--ignorefile /waivers.yaml --show-suppressed)\n          fi")
+        ->and($gate)->toContain('docker run --rm -v "$RUNNER_TEMP/image.tar:/image.tar:ro" "${mount[@]}" "$TRIVY_IMAGE" image --input /image.tar')
+        ->and($gate)->toContain('--scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed "${flags[@]}" --exit-code 1')
+        ->and($gate)->toContain('WAIVERS: .github/scripts/openhdid-image.trivyignore.yaml')
+        ->and(substr_count($release, 'ignorefile'))->toBe(1)
+        ->and($release)->not->toContain('helper-images');
 });
 
 it('waives a helper image finding only by its id and exact path or exact package version, with a reason, for the reviewed gosu', function (): void {
     // The file belongs to both layouts (deploy/openhdid/repo in the main repository, the root of the
     // exported tree); a missing file is a defect, not a reason to skip.
-    $path = collect([base_path('deploy/openhdid/repo/.github/scripts/helper-images.trivyignore.yaml'), base_path('.github/scripts/helper-images.trivyignore.yaml')])
-        ->first(fn (string $candidate): bool => is_file($candidate));
+    $path = platformScriptWaiverFile('helper-images.trivyignore.yaml');
     expect($path)->not->toBeNull();
     $waivers = (string) file_get_contents((string) $path);
 
-    // Comments aside, the file is the one key and complete entries in exactly this form: Trivy stops on a
-    // YAML error (an unquoted ": " or a backslash escape in a statement), and a glob, a quoted or escaped
-    // path or a missing path would waive too much. A system package (an apk finding has no path) is named by
-    // its package URL with the exact version and no qualifiers: every architecture, no other version.
-    // The dates are the preflight's to check (against today).
+    expect(platformScriptWaiverEntries($waivers))->not->toBeEmpty();
+
+    // The evidence names the gosu binary it was made for; the preflight compares it with the pinned image.
+    expect($waivers)->toMatch('/^# felülvizsgált gosu: \d+(\.\d+)+ \(go\d+(\.\d+)+\)$/m');
+});
+
+it('waives a finding of the OpenHDID image only by its id and exact package version, with a reason, for at most 45 days', function (): void {
+    // The file exists only while a release needs it; the next release removes the waiver and the file.
+    $path = platformScriptWaiverFile('openhdid-image.trivyignore.yaml');
+    if ($path === null) {
+        $this->markTestSkipped('This release has no waiver for the image of OpenHDID.');
+    }
+    $waivers = (string) file_get_contents($path);
+    $entries = platformScriptWaiverEntries($waivers);
+
+    expect($entries)->not->toBeEmpty();
+    foreach ($entries as $waiver) {
+        // A system package of the image, never a path: a path would waive a binary the release builds.
+        $purls = $waiver['purls'] ?? '';
+        expect($purls)->not->toBe('', "{$waiver['id']}: only an Alpine package version can be waived")
+            ->and(preg_match_all('/^      - pkg:apk\/alpine\//m', $purls))->toBe(substr_count($purls, "\n"), "{$waiver['id']}: only Alpine package versions can be waived")
+            ->and($waiver['paths'] ?? '')->toBe('');
+        // Short: the publisher's other architecture is expected within weeks, the next release fixes it.
+        expect(CarbonImmutable::createFromFormat('!Y-m-d', $waiver['date'], 'UTC')->lessThanOrEqualTo(now('UTC')->addDays(45)->startOfDay()))
+            ->toBeTrue("{$waiver['id']}: {$waiver['date']} is more than 45 days ahead");
+    }
+});
+
+/**
+ * A waiver file of .github/scripts in either layout: under deploy/openhdid/repo in the main repository, at
+ * the root of an exported tree.
+ */
+function platformScriptWaiverFile(string $name): ?string
+{
+    return collect([base_path('deploy/openhdid/repo/.github/scripts/'.$name), base_path('.github/scripts/'.$name)])
+        ->first(fn (string $candidate): bool => is_file($candidate));
+}
+
+/**
+ * The entries of a Trivy waiver file, checked for their exact form.
+ *
+ * Comments aside, the file is the one key and complete entries in exactly this form: Trivy stops on a
+ * YAML error (an unquoted ": " or a backslash escape in a statement), and a glob, a quoted or escaped
+ * path or a missing path would waive too much. A system package (an apk finding has no path) is named by
+ * its package URL with the exact version and no qualifiers: every architecture, no other version.
+ * The dates are the preflight's to check against today; here they are only real dates.
+ *
+ * @return list<array{id: string, paths?: string, purls?: string, statement: string, date: string}>
+ */
+function platformScriptWaiverEntries(string $waivers): array
+{
     $entry = '  - id: (?<id>CVE-\d{4}-\d{4,}|GHSA(?:-[0-9a-z]{4}){3})\n'
         .'(?:    paths:\n(?<paths>(?:      - [A-Za-z0-9._+-][A-Za-z0-9._\/+-]*\n)+)'
         .'|    purls:\n(?<purls>(?:      - pkg:[a-z]+\/[a-z0-9._-]+\/[a-z0-9._+-]+@[0-9][A-Za-z0-9._+-]*\n)+))'
@@ -691,21 +755,19 @@ it('waives a helper image finding only by its id and exact path or exact package
     $body = (string) preg_replace('/^#.*\n/m', '', $waivers);
     expect($body)->toStartWith("vulnerabilities:\n");
     $list = substr($body, strlen("vulnerabilities:\n"));
-    preg_match_all('/'.$entry.'/', $list, $entries, PREG_SET_ORDER);
+    preg_match_all('/'.$entry.'/', $list, $entries, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL);
 
-    expect($entries)->not->toBeEmpty()
-        ->and(preg_replace('/'.$entry.'/', '', $list))->toBe('');
+    expect(preg_replace('/'.$entry.'/', '', $list))->toBe('');
 
     $ids = array_column($entries, 'id');
     expect($ids)->toBe(array_values(array_unique($ids)));
     foreach ($entries as $waiver) {
-        $date = CarbonImmutable::createFromFormat('!Y-m-d', $waiver['date'], 'UTC');
+        $date = CarbonImmutable::createFromFormat('!Y-m-d', (string) $waiver['date'], 'UTC');
         expect($date instanceof CarbonImmutable && $date->format('Y-m-d') === $waiver['date'])->toBeTrue("{$waiver['id']}: {$waiver['date']} is no date");
     }
 
-    // The evidence names the gosu binary it was made for; the preflight compares it with the pinned image.
-    expect($waivers)->toMatch('/^# felülvizsgált gosu: \d+(\.\d+)+ \(go\d+(\.\d+)+\)$/m');
-});
+    return array_map(fn (array $waiver): array => array_filter($waiver, fn (mixed $value, int|string $key): bool => is_string($key) && $value !== null, ARRAY_FILTER_USE_BOTH), $entries);
+}
 
 /**
  * An ARG of the sandbox's Dockerfile, as platform.sh left it.
@@ -719,20 +781,105 @@ function platformScriptArg(array $sandbox, string $name): string
     return $match[1] ?? '';
 }
 
-it('keeps libcurl on the last release with NTLM when curl.se offers one without it', function (): void {
-    // curl removed NTLM in 8.24.0 (docs/DEPRECATE.md); the EWS mail transport signs in with it.
+it('keeps Valkey on its pinned Alpine branch, and says so, while no Valkey image exists for a newer Alpine yet', function (): void {
+    // 2026-12-08: Alpine 3.25 was out, Valkey had no -alpine3.25 tag, and the check stopped without a word.
     $sandbox = platformScriptSandbox();
-    $pinned = platformScriptArg($sandbox, 'CURL_VERSION');
-    platformScriptFeeds($sandbox, ['https://curl.se/info' => "Version: 8.24.0\n"]);
+    $php = platformScriptArg($sandbox, 'PHP_IMAGE');
+    $node = platformScriptArg($sandbox, 'NODE_IMAGE');
+    preg_match('/^php:([0-9.]+)-fpm-alpine(\d+)\.(\d+)@/', $php, $parts);
+    preg_match('/^node:([0-9.]+)-alpine/', $node, $nodeParts);
+    $alpine = $parts[2].'.'.$parts[3];
+    $newer = $parts[2].'.'.((int) $parts[3] + 1);
+    $valkey = platformScriptTag($sandbox['pins'], 'valkey/valkey');
+    platformScriptFeeds($sandbox, [
+        'https://endoflife.date/api/alpine-linux.json' => json_encode([['cycle' => $newer, 'eol' => '2999-12-31'], ['cycle' => $alpine, 'eol' => '2999-12-31']]),
+        "https://hub.docker.com/v2/repositories/valkey/valkey/tags?page_size=100&name=-alpine{$newer}" => json_encode(['results' => []]),
+    ]);
+    platformScriptRegistry($sandbox, [
+        "php:{$parts[1]}-fpm-alpine{$newer}" => platformScriptRebuilt('php new alpine'),
+        "node:{$nodeParts[1]}-alpine{$newer}" => platformScriptRebuilt('node new alpine'),
+        "alpine:{$newer}" => platformScriptRebuilt('alpine new'),
+    ]);
 
     $check = platformScriptRun($sandbox, 'check');
-    $apply = platformScriptRun($sandbox, 'apply');
-    $calls = (string) @file_get_contents($sandbox['root'].'/calls');
 
-    expect($pinned)->toBe('8.23.0')
-        ->and($check->exitCode())->toBe(0, $check->output().$check->errorOutput())
-        ->and($check->output())->toMatch('/libcurl\s+8\.23\.0\s+naprakész .*8\.24\.0.*NTLM/u')
-        ->and($apply->exitCode())->toBe(0, $apply->output().$apply->errorOutput())
-        ->and(platformScriptArg($sandbox, 'CURL_VERSION'))->toBe('8.23.0')
-        ->and($calls)->not->toContain('curl-8.24.0');
+    expect($check->exitCode())->toBe(0, $check->output().$check->errorOutput())
+        ->and($check->output())->toMatch('/Alpine\s+'.preg_quote($alpine, '/').'\s+→ '.preg_quote($newer, '/').'/u')
+        ->and($check->output())->toMatch('/Valkey\s+\S+\s+naprakész \(az Alpine '.preg_quote($newer, '/').'-ra még nincs Valkey \d+-image: az Alpine '.preg_quote($alpine, '/').' ágon marad\)/u');
+
+    $apply = platformScriptRun($sandbox, 'apply');
+
+    expect($apply->exitCode())->toBe(0, $apply->output().$apply->errorOutput())
+        ->and(platformScriptArg($sandbox, 'PHP_IMAGE'))->toStartWith("php:{$parts[1]}-fpm-alpine{$newer}@")
+        ->and((string) file_get_contents($sandbox['here'].'/repo/compose.yaml'))->toContain("{$valkey}@{$sandbox['pins'][$valkey]}");
+});
+
+it('names the missing Valkey tags instead of stopping without a word', function (): void {
+    $sandbox = platformScriptSandbox();
+    preg_match('/-fpm-alpine([0-9.]+)@/', platformScriptArg($sandbox, 'PHP_IMAGE'), $alpine);
+    platformScriptFeeds($sandbox, [
+        "https://hub.docker.com/v2/repositories/valkey/valkey/tags?page_size=100&name=-alpine{$alpine[1]}" => json_encode(['results' => [['name' => 'latest']]]),
+    ]);
+
+    $check = platformScriptRun($sandbox, 'check');
+
+    expect($check->exitCode())->not->toBe(0)
+        ->and($check->errorOutput())->toContain('valkey/valkey:')
+        ->and($check->errorOutput())->toContain("-alpine{$alpine[1]}");
+});
+
+it('moves PHP to a release that php.net lists while endoflife.date still shows the previous one', function (): void {
+    // 2026-12-17: PHP 8.5.14 (security) and its image were out, endoflife.date still said 8.5.13, and the
+    // check called the pinned PHP up to date while the advisory check below it called it affected.
+    $sandbox = platformScriptSandbox();
+    preg_match('/^php:(\d+\.\d+)\.(\d+)-fpm-alpine([0-9.]+)@/', platformScriptArg($sandbox, 'PHP_IMAGE'), $parts);
+    [$branch, $current, $alpine] = [$parts[1], $parts[1].'.'.$parts[2], $parts[3]];
+    $next = $branch.'.'.((int) $parts[2] + 1);
+    platformScriptFeeds($sandbox, [
+        'https://www.php.net/releases/index.php?json&max=100&version='.$branch => json_encode([
+            $next => ['date' => '02 Jan 2000', 'tags' => ['security']],
+            $current => ['date' => '01 Jan 2000', 'tags' => ['security']],
+        ]),
+    ]);
+    platformScriptRegistry($sandbox, ["php:{$next}-fpm-alpine{$alpine}" => platformScriptRebuilt('php next')]);
+
+    $check = platformScriptRun($sandbox, 'check');
+
+    expect($check->exitCode())->toBe(0, $check->output().$check->errorOutput())
+        ->and($check->output())->toMatch('/PHP\s+'.preg_quote($current, '/').'\s+→ '.preg_quote($next, '/').'/u');
+
+    $apply = platformScriptRun($sandbox, 'apply');
+
+    expect($apply->exitCode())->toBe(0, $apply->output().$apply->errorOutput())
+        ->and(platformScriptArg($sandbox, 'PHP_IMAGE'))->toBe("php:{$next}-fpm-alpine{$alpine}@".platformScriptRebuilt('php next'));
+});
+
+it('keeps the newer PHP release of endoflife.date when php.net lists only older ones', function (): void {
+    $sandbox = platformScriptSandbox();
+    preg_match('/^php:(\d+\.\d+)\.(\d+)-fpm-alpine([0-9.]+)@/', platformScriptArg($sandbox, 'PHP_IMAGE'), $parts);
+    [$branch, $current, $alpine] = [$parts[1], $parts[1].'.'.$parts[2], $parts[3]];
+    $next = $branch.'.'.((int) $parts[2] + 1);
+    platformScriptFeeds($sandbox, [
+        'https://endoflife.date/api/php.json' => json_encode([['cycle' => $branch, 'latest' => $next]]),
+    ]);
+    platformScriptRegistry($sandbox, ["php:{$next}-fpm-alpine{$alpine}" => platformScriptRebuilt('php next')]);
+
+    $check = platformScriptRun($sandbox, 'check');
+
+    expect($check->exitCode())->toBe(0, $check->output().$check->errorOutput())
+        ->and($check->output())->toMatch('/PHP\s+'.preg_quote($current, '/').'\s+→ '.preg_quote($next, '/').'/u');
+});
+
+it('stops with the reason when the php.net release list has no release of the pinned branch', function (): void {
+    $sandbox = platformScriptSandbox();
+    preg_match('/^php:(\d+\.\d+)\./', platformScriptArg($sandbox, 'PHP_IMAGE'), $parts);
+    platformScriptFeeds($sandbox, [
+        'https://www.php.net/releases/index.php?json&max=100&version='.$parts[1] => json_encode(['error' => 'Unknown version']),
+    ]);
+
+    $check = platformScriptRun($sandbox, 'check');
+
+    expect($check->exitCode())->not->toBe(0)
+        ->and($check->errorOutput())->toContain('php.net')
+        ->and(platformScriptHashes($sandbox['here']))->toBe($sandbox['before']);
 });

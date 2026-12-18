@@ -1,7 +1,7 @@
 # Weekly vulnerability scan of the published image and of the helper images the
 # latest release pins (MariaDB, Valkey: compose.yaml and the infra host's file).
-# Trivy sees the Alpine packages and the PHP packages of the image only: the
-# upstream job compares the source-built nginx, PHP, libcurl, phpredis and
+# Trivy sees the Alpine packages (libcurl among them) and the PHP packages of the
+# image only: the upstream job compares the source-built nginx, PHP, phpredis and
 # headers-more of the latest image with their vendors' advisories
 # (.github/scripts/upstream-advisories.sh and its public exceptions file), and
 # audits the release tag's lock files, the bundled vue and vue-router included.
@@ -113,28 +113,27 @@ jobs:
         run: |
           docker pull --quiet "$IMAGE" > /dev/null
           release=$(docker run --rm "$IMAGE" version)
-          php_versions=$(docker run --rm --entrypoint php "$IMAGE" -r 'echo PHP_VERSION, " ", curl_version()["version"], " ", phpversion("redis"), PHP_EOL;')
+          php_versions=$(docker run --rm --entrypoint php "$IMAGE" -r 'echo PHP_VERSION, " ", phpversion("redis"), PHP_EOL;')
           nginx_build=$(docker run --rm --entrypoint nginx "$IMAGE" -V 2>&1)
-          read -r php libcurl phpredis <<< "$php_versions"
+          read -r php phpredis <<< "$php_versions"
           nginx=$(sed -n 's|^nginx version: nginx/\([0-9.]*\).*|\1|p' <<< "$nginx_build")
           headers_more=$(sed -n 's|.*headers-more-nginx-module-\([0-9.]*\).*|\1|p' <<< "$nginx_build")
           if ! [[ $release =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
             echo "The image names no release version: '$release'" >&2
             exit 1
           fi
-          for value in "$nginx" "$headers_more" "$php" "$libcurl" "$phpredis"; do
+          for value in "$nginx" "$headers_more" "$php" "$phpredis"; do
             if ! [[ $value =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
               echo "Unreadable component version in the image: '$value'" >&2
               exit 1
             fi
           done
-          echo "OpenHDID $release: nginx $nginx (headers-more $headers_more), PHP $php, libcurl $libcurl, phpredis $phpredis"
+          echo "OpenHDID $release: nginx $nginx (headers-more $headers_more), PHP $php, phpredis $phpredis"
           {
             echo "release=$release"
             echo "nginx=$nginx"
             echo "headers_more=$headers_more"
             echo "php=$php"
-            echo "libcurl=$libcurl"
             echo "phpredis=$phpredis"
           } >> "$GITHUB_OUTPUT"
       # The script, its exceptions and the lock files come from the release tag of that image.
@@ -146,10 +145,9 @@ jobs:
           persist-credentials: false
       - name: Compare the versions with the vendors' advisories
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: bash .github/scripts/upstream-advisories.sh "nginx=$NGINX" "libcurl=$LIBCURL" "php=$PHP" "phpredis=$PHPREDIS" "headers-more=$HEADERS_MORE"
+        run: bash .github/scripts/upstream-advisories.sh "nginx=$NGINX" "php=$PHP" "phpredis=$PHPREDIS" "headers-more=$HEADERS_MORE"
         env:
           NGINX: ${{ steps.image.outputs.nginx }}
-          LIBCURL: ${{ steps.image.outputs.libcurl }}
           PHP: ${{ steps.image.outputs.php }}
           PHPREDIS: ${{ steps.image.outputs.phpredis }}
           HEADERS_MORE: ${{ steps.image.outputs.headers_more }}

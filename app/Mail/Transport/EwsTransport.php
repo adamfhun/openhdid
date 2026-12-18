@@ -2,6 +2,7 @@
 
 namespace App\Mail\Transport;
 
+use GuzzleHttp\Handler\CurlHandler;
 use Illuminate\Contracts\Cache\Repository as Cache;
 use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Http\Client\ConnectionException;
@@ -18,8 +19,9 @@ use Symfony\Component\Mime\RawMessage;
 
 /**
  * Sends mail through Exchange Web Services (CreateItem with MIME content).
- * Authentication is basic, NTLM, or an Entra client-credentials token,
- * chosen by `hdid.ews.auth`.
+ * Authentication is basic, NTLM (Windows authentication, our own NTLMv2
+ * client, see Ntlm), or an Entra client-credentials token, chosen by
+ * `hdid.ews.auth`.
  *
  * A refused request is reported with what the operator needs to act: the
  * HTTP status, the authentication methods the server offers on a 401, the
@@ -77,27 +79,9 @@ class EwsTransport extends AbstractTransport
         parent::__construct();
     }
 
-    /** Test seam: null reads the real libcurl, a bool pretends. */
-    public static ?bool $ntlmSupported = null;
-
     public function __toString(): string
     {
         return 'ews';
-    }
-
-    /**
-     * Whether this PHP's libcurl can do NTLM. Alpine's curl cannot, which is
-     * why the OpenHDID image builds its own libcurl (Dockerfile); a classic
-     * installation depends on the distribution's curl.
-     */
-    public static function ntlmSupported(): bool
-    {
-        return self::$ntlmSupported ?? (bool) (curl_version()['features'] & CURL_VERSION_NTLM);
-    }
-
-    public static function ntlmUnavailableMessage(): string
-    {
-        return __('EWS_AUTH=ntlm cannot work here: the libcurl of this PHP has no NTLM support. Use a PHP whose libcurl has NTLM (the OpenHDID image from 1.8.0 does), basic (enable basic authentication on the EWS virtual directory), oauth (Exchange Online), or an SMTP connector (MAIL_MAILER=smtp).');
     }
 
     /**
@@ -127,10 +111,6 @@ class EwsTransport extends AbstractTransport
 
     protected function doSend(SentMessage $message): void
     {
-        if ($this->config['auth'] === 'ntlm' && ! self::ntlmSupported()) {
-            throw new TransportException('EWS CreateItem failed: '.self::ntlmUnavailableMessage());
-        }
-
         $mime = base64_encode($message->toString());
 
         // SendOnly takes no SavedItemFolderId: Exchange keeps no copy of the message.
@@ -153,9 +133,9 @@ class EwsTransport extends AbstractTransport
 XML;
 
         try {
-            $response = $this->request()
-                ->withBody($body, 'text/xml; charset=utf-8')
-                ->post($this->config['url']);
+            $response = $this->config['auth'] === 'ntlm'
+                ? $this->postWithNtlm($body)
+                : $this->request()->withBody($body, 'text/xml; charset=utf-8')->post($this->config['url']);
         } catch (ConnectionException $e) {
             throw new TransportException('EWS CreateItem failed: the server could not be reached ('.$e->getMessage().'). Check EWS_URL, the firewall, the outbound proxy (HDID_HTTP_PROXY) and the CA of an internal certificate.', 0, $e);
         }
@@ -204,18 +184,93 @@ XML;
         return implode(' · ', $parts);
     }
 
+    /**
+     * Windows authentication binds the sign-in to the connection: the
+     * NEGOTIATE message goes out without the body, the server answers 401
+     * with its CHALLENGE, and the AUTHENTICATE message goes with the SOAP body
+     * over the same connection. Both requests run on one curl handler, whose
+     * pooled handle keeps that connection open between them; the first also
+     * asks curl for the server certificate, the source of the channel binding
+     * that Exchange with Extended Protection checks. libcurl's own NTLM is not
+     * used: curl 8.24 removed it.
+     */
+    private function postWithNtlm(string $body): Response
+    {
+        $url = (string) $this->config['url'];
+        $ntlm = Ntlm::forAccount((string) $this->config['username'], (string) $this->config['password']);
+        $handler = new CurlHandler;
+
+        $first = $this->request()->setHandler($handler)
+            ->withOptions(['curl' => [CURLOPT_CERTINFO => true]])
+            ->withHeaders(['Authorization' => 'NTLM '.base64_encode($ntlm->negotiate())])
+            ->withBody('', 'text/xml; charset=utf-8')
+            ->post($url);
+
+        if (($challenge = self::ntlmChallenge($first)) === null) {
+            throw new TransportException('EWS CreateItem failed: '.self::describe($first).' · the Windows sign-in (NTLM) did not start: the server sent no NTLM challenge. EWS_AUTH=ntlm needs Windows authentication (NTLM) on the EWS virtual directory.');
+        }
+
+        $binding = null;
+        if (strtolower((string) parse_url($url, PHP_URL_SCHEME)) === 'https' && is_string($certificate = $first->handlerStats()['certinfo'][0]['Cert'] ?? null)) {
+            $binding = Ntlm::channelBinding($certificate);
+        }
+
+        $second = $this->request()->setHandler($handler)
+            ->withHeaders(['Authorization' => 'NTLM '.base64_encode($ntlm->authenticate($challenge, 'HTTP/'.parse_url($url, PHP_URL_HOST), $binding))])
+            ->withBody($body, 'text/xml; charset=utf-8')
+            ->post($url);
+
+        if ($second->status() === 401) {
+            $before = self::connectionOf($first);
+            $after = self::connectionOf($second);
+            $kept = $before === null || $after === null || $before === $after;
+
+            throw new TransportException('EWS CreateItem failed: '.self::describe($second).' · the Windows sign-in (NTLM) was refused: '.($kept
+                ? 'check EWS_USERNAME (DOMAIN\\user or user@domain), EWS_PASSWORD and whether the account may use NTLM. With Extended Protection on Exchange, a proxy that inspects TLS or a load balancer that ends TLS in front of Exchange breaks the channel binding.'
+                : 'the connection was not kept open between the two NTLM steps (a proxy or load balancer in between closed it, or sent the second request to another server).'));
+        }
+
+        return $second;
+    }
+
+    /** The decoded NTLM CHALLENGE of a 401 answer, or null when the server sent none. */
+    private static function ntlmChallenge(Response $response): ?string
+    {
+        if ($response->status() !== 401) {
+            return null;
+        }
+
+        foreach ($response->toPsrResponse()->getHeader('WWW-Authenticate') as $offer) {
+            foreach (explode(',', $offer) as $part) {
+                if (preg_match('/^\s*NTLM\s+([A-Za-z0-9+\/]+=*)\s*$/i', $part, $match) === 1 && ($decoded = base64_decode($match[1], true)) !== false) {
+                    return $decoded;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /** Which connection curl used: its connection id, or the local address where the PHP build has none. */
+    private static function connectionOf(Response $response): ?string
+    {
+        $stats = $response->handlerStats();
+
+        if (isset($stats['conn_id']) && $stats['conn_id'] >= 0) {
+            return 'id '.$stats['conn_id'];
+        }
+
+        return ! empty($stats['local_port']) ? ($stats['local_ip'] ?? '').':'.$stats['local_port'] : null;
+    }
+
     private function request(): PendingRequest
     {
         $request = $this->http->timeout(30)->withOptions(['verify' => $this->config['verify_tls']]);
 
-        // Guzzle 8 handles basic and digest itself and ignores other `auth` types, so an
-        // `auth => [user, password, 'ntlm']` request went out without credentials. NTLM is
-        // libcurl's own: it is set on the handle, and libcurl runs the three-step handshake.
+        // Guzzle 8 handles basic and digest itself and ignores other `auth` types; NTLM is
+        // our own handshake (postWithNtlm), which sets the Authorization header per step.
         return match ($this->config['auth']) {
-            'ntlm' => $request->withOptions(['curl' => [
-                CURLOPT_HTTPAUTH => CURLAUTH_NTLM,
-                CURLOPT_USERPWD => $this->config['username'].':'.$this->config['password'],
-            ]]),
+            'ntlm' => $request,
             'oauth' => $request->withToken($this->oauthToken()),
             default => $request->withBasicAuth((string) $this->config['username'], (string) $this->config['password']),
         };

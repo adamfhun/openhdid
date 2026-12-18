@@ -460,3 +460,14 @@ release 1.17.2 date=2026-12-11 status=published rolling=yes downtime=db-restart 
   image.db valkey-sessions
   sum compose.yaml 26a6fc9eb979f88db7c461a5d73890f9fcab41bbfa9e0a53c28169ef3eee41d1
   sum profile-10k-infra.yaml 0139b1db302e66b57da3c0f3c259c29febb841e7fd791082bf9432e934e8efe4
+
+release 1.17.3 date=2026-12-18 status=published rolling=yes downtime=db-restart signout=none
+  image-runtime EWS-OWN-NTLM
+  manual EWS-NTLM-TEST when=after detect=value:EWS_AUTH=ntlm
+  image.db mariadb
+  sum compose.yaml 50d2c41b76b6539f7a7e2b74ff3db6563551e078c0857b94545ae1a60fa39954
+  sum profile-10k-infra.yaml 15dfa98c5b00b56eda1d0aa5e6978f82e8753a2fe3dc9d43573744af1b01571f
+  text EWS-OWN-NTLM hu -- Az Exchange Windows-hitelesítése (EWS_AUTH=ntlm) az alkalmazás saját NTLMv2-jével megy, az image az Alpine libcurl-jét használja; a beállítás nem változik.
+  text EWS-OWN-NTLM en -- The Exchange Windows authentication (EWS_AUTH=ntlm) runs on the application's own NTLMv2, and the image uses Alpine's libcurl; the setting stays the same.
+  text EWS-NTLM-TEST hu -- Küldjön próbalevelet: docker compose exec web php artisan hdid:test-mail <cím> --now; „was refused” vagy „not kept open” esetén a TROUBLESHOOTING.md 13. fejezete mondja, mit nézzen.
+  text EWS-NTLM-TEST en -- Send a test mail: docker compose exec web php artisan hdid:test-mail <address> --now; on "was refused" or "not kept open", chapter 13 of TROUBLESHOOTING.md says what to check.

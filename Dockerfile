@@ -6,25 +6,19 @@
 #
 # Every base image is pinned by digest and every download by SHA-256. The
 # maintainer script (platform.sh) updates the values below together. It pins a
-# new nginx or curl tarball only when a pinned key signed it, and the build
-# checks the curl signature against the pinned key again. headers-more and
-# phpredis publish no signature: their SHA-256 comes from the first download.
+# new nginx tarball only when a pinned key signed it. headers-more and phpredis
+# publish no signature: their SHA-256 comes from the first download.
 
-ARG PHP_IMAGE=php:8.5.13-fpm-alpine3.25@sha256:cb7b14ce4f380d9c3785a6a5c88fb1624026bdf6c907c5620605809cc541adc5
-ARG NODE_IMAGE=node:26.15.0-alpine3.25@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e
-ARG COMPOSER_IMAGE=composer:2.11.3@sha256:7300b1d7254fa3d1db0d6b30f006f7898fc768f28db6720607cb66e59566032f
-ARG ALPINE_IMAGE=alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+ARG PHP_IMAGE=php:8.5.14-fpm-alpine3.25@sha256:62255a05502384823e12c0bc74adf9b02c18b697c0a3d0d769f649cb2630b3c9
+ARG NODE_IMAGE=node:26.15.0-alpine3.25@sha256:df75aada7d777a1df91caffb68473c444bd6c9704280d878e6d66b4f638a58d3
+ARG COMPOSER_IMAGE=composer:2.11.4@sha256:513292111b748cce9a7a781a50a2a8d8cdffbb7d846d8c9434fa6ef43068e818
+ARG ALPINE_IMAGE=alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 ARG NGINX_VERSION=1.31.11
 ARG NGINX_SHA256=70a9423c0adb82c6092ce2aed7b724c0fb5a50ca15749b1be36f5d76eb19915e
 ARG HEADERS_MORE_VERSION=0.42
 ARG HEADERS_MORE_SHA256=6f0e023e40149b19c8f9548a648ac53ac010e27829aee109abe88106609c041f
 ARG PHPREDIS_VERSION=6.3.0
 ARG PHPREDIS_SHA256=0d5141f634bd1db6c1ddcda053d25ecf2c4fc1c395430d534fd3f8d51dd7f0b5
-ARG CURL_VERSION=8.23.0
-ARG CURL_SHA256=8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5
-# Daniel Stenberg's release-signing key (https://daniel.haxx.se/mykey.asc). Only this key goes from the
-# downloaded key file into the keyring gpgv checks with: a key added beside it signs nothing.
-ARG CURL_PGP_FINGERPRINT=27EDEAF22F3ABCEB50DB9A125CC908FDB71E12C2
 
 FROM ${COMPOSER_IMAGE} AS composer
 
@@ -83,61 +77,6 @@ RUN set -eux; \
     make install; \
     strip /usr/sbin/nginx; \
     /usr/sbin/nginx -V
-
-# --- libcurl from source: Alpine builds curl without NTLM, and Exchange (EWS) behind
-# Windows authentication needs it. The version is at least the Alpine package's, so the
-# PHP curl extension (linked against libcurl.so.4) finds every symbol and loads it
-# unchanged from /usr/local/lib, which musl searches before /usr/lib. Only the shared
-# library goes into the runtime image; the runtime stage asserts that PHP picked it up.
-FROM ${ALPINE_IMAGE} AS libcurl
-ARG CURL_VERSION
-ARG CURL_SHA256
-ARG CURL_PGP_FINGERPRINT
-SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
-WORKDIR /src
-# The signature is checked with gpgv against a keyring that holds the pinned key alone
-# (a full 40-digit fingerprint: a short key id or an empty value would select other keys).
-# The archive is decompressed to a file and untarred in a second step: busybox's
-# built-in xz path (tar -J) runs the decompressor as a piped child, which now and
-# then died with a silent exit code 1 on the GitHub runners (two of four release
-# builds on 2026-10-23); two plain steps have no pipe to race on.
-RUN set -eux; \
-    apk add --no-cache build-base gnupg nghttp2-dev openssl-dev xz zlib-dev; \
-    wget -q -O curl.tar.xz "https://curl.se/download/curl-${CURL_VERSION}.tar.xz"; \
-    wget -q -O curl.tar.xz.asc "https://curl.se/download/curl-${CURL_VERSION}.tar.xz.asc"; \
-    wget -q -O mykey.asc https://daniel.haxx.se/mykey.asc; \
-    echo "${CURL_SHA256}  curl.tar.xz" | sha256sum -c -; \
-    test "${#CURL_PGP_FINGERPRINT}" -eq 40; \
-    test -z "$(printf '%s' "${CURL_PGP_FINGERPRINT}" | tr -d '0-9A-F')"; \
-    GNUPGHOME="$(mktemp -d)"; export GNUPGHOME; \
-    gpg --batch --quiet --import mykey.asc; \
-    gpg --batch --export "${CURL_PGP_FINGERPRINT}" > pinned.gpg; \
-    test -s pinned.gpg; \
-    gpgv --keyring ./pinned.gpg curl.tar.xz.asc curl.tar.xz; \
-    gpgconf --kill all; rm -rf "$GNUPGHOME" pinned.gpg mykey.asc curl.tar.xz.asc; \
-    xz -d curl.tar.xz; \
-    tar -xf curl.tar; \
-    rm -f curl.tar; \
-    test -d "curl-${CURL_VERSION}"
-WORKDIR /src/curl-${CURL_VERSION}
-RUN set -eux; \
-    ./configure \
-        --prefix=/usr/local \
-        --disable-static \
-        --with-openssl \
-        --with-nghttp2 \
-        --with-zlib \
-        --with-ca-bundle=/etc/ssl/certs/ca-certificates.crt \
-        --enable-ntlm \
-        --enable-ipv6 \
-        --disable-dict --disable-file --disable-ftp --disable-gopher --disable-imap --disable-ldap --disable-ldaps \
-        --disable-mqtt --disable-pop3 --disable-rtsp --disable-smb --disable-smtp --disable-telnet --disable-tftp \
-        --disable-manual --disable-docs \
-        --without-brotli --without-libidn2 --without-libpsl --without-zstd; \
-    make -j"$(nproc)"; \
-    make install-strip DESTDIR=/out; \
-    features="$(LD_LIBRARY_PATH=/out/usr/local/lib /out/usr/local/bin/curl -V)"; \
-    case "$features" in *NTLM*) ;; *) echo "libcurl was built without NTLM" >&2; exit 1 ;; esac
 
 # --- PHP with only the extensions the application needs ---
 FROM ${PHP_IMAGE} AS php
@@ -227,7 +166,6 @@ RUN set -eux; \
     mkdir -p /etc/nginx /usr/local/share/openhdid /etc/openhdid/tls /etc/openhdid/ca
 COPY --from=nginx /usr/sbin/nginx /usr/sbin/nginx
 COPY --from=nginx /etc/nginx/mime.types /etc/nginx/fastcgi_params /etc/nginx/
-COPY --from=libcurl /out/usr/local/lib/libcurl.so.4* /usr/local/lib/
 COPY docker/php.ini /usr/local/etc/php/conf.d/zz-openhdid.ini
 COPY docker/php-fpm.conf /usr/local/etc/php-fpm.d/openhdid.conf
 COPY docker/runtime.php docker/error.html /usr/local/share/openhdid/
@@ -243,7 +181,7 @@ RUN set -eux; \
     chown -R www-data:www-data /app/storage; \
     nginx -v; \
     php -r 'foreach (["intl", "redis", "pdo_mysql", "pcntl", "soap", "zip", "bcmath", "Zend OPcache"] as $e) { if (! extension_loaded($e)) { fwrite(STDERR, "missing PHP extension: $e\n"); exit(1); } }'; \
-    php -r 'if (! (curl_version()["features"] & CURL_VERSION_NTLM)) { fwrite(STDERR, "the PHP curl extension did not pick up the NTLM-capable libcurl\n"); exit(1); }'
+    php -r 'if (! in_array("md4", hash_algos(), true)) { fwrite(STDERR, "the PHP hash extension has no MD4, which the EWS Windows sign-in (NTLM) needs\n"); exit(1); }'
 
 ENV HOME=/tmp \
     APP_ENV=production \

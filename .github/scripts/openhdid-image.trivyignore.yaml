@@ -1,0 +1,51 @@
+# OpenHDID – a saját image Trivy-vizsgálatának elfogadott kivétele a kiadási kapukban.
+#
+# A saját image vizsgálata (preflight, release.yml) alapból kivétel nélkül fut. Ez a fájl csak akkor létezik,
+# ha egy kiadás fontos javítást hoz (például a PHP biztonsági kiadását), egy Alpine-csomag javított
+# változata viszont csak az egyik architektúrára jelent meg, és a lelet olyan kódra szól, amely nincs az
+# image-ben, vagy amelyet az image-ben semmi nem hív (megrendelői döntés, 2026-12-18). A kivétel rövid
+# határidejű, a következő kiadás megszünteti, és utána a fájl is törlődik. A heti vizsgálat
+# (security-scan.yml) nem alkalmazza: a javított kiadásig jelez. A formát (azonosító, pontos
+# csomagverzió, indoklás, legfeljebb 45 napra szóló dátum) a PlatformScriptTest ellenőrzi; a preflight
+# azt is, hogy a Trivy beolvassa, és egyik dátum sem járt le.
+# Bejegyzésenként: id, purls (rendszercsomagnál pkg:apk/alpine/<név>@<pontos verzió>, minősítők nélkül:
+# minden architektúrán illeszkedik, más verzión nem), statement (idézőjelben), expired_at (ÉÉÉÉ-HH-NN).
+#
+# sqlite-libs 3.54.1-r0, CVE-2026-119586 (OpenHDID 1.17.3, 2026-12-18):
+# - A sérülékenység a SQLite parancssori programjának (sqlite3) .recover parancsában van: a kimenetébe
+#   egy rosszindulatú adatbázis sémájából pont-parancsok (.shell, .system) kerülhetnek, amelyek akkor
+#   futnak, ha valaki a kimenetet a sqlite3 programba vezeti (NVD).
+# - Az Alpine javítása (aports 3.25-stable, main/sqlite, CVE-2026-119586.patch) csak a parancssori
+#   program forrását (shell.c) módosítja; a sqlite-libs csomag (usr/lib/libsqlite3.so.*) azért szerepel a
+#   leletek között, mert a javítás a forráscsomag minden alcsomagjára szól.
+# - Az image-ben nincs sqlite3 program és sqlite csomag, csak a sqlite-libs (a PHP pdo_sqlite és sqlite3
+#   kiterjesztése miatt); a libsqlite3.so-ban sincs .recover kód (sqlite3_recover és a pont-parancsok
+#   szövege: 0 találat). A konténer indításkori ellenőrzése csak a DB_CONNECTION=mariadb értéket fogadja el.
+# - Az amd64 image a javított 3.54.1-r1-et kapja, rá ez a bejegyzés nem illeszkedik. Az arm64 image azért
+#   marad 3.54.1-r0-n, mert az Alpine összes ARM-es építője 2026-12-15 12:49 UTC óta nem épített
+#   (build.alpinelinux.org/buildlogs, build-3-25-aarch64); a következő kiadás a javított csomagot hozza.
+#
+# busybox, busybox-binsh, ssl_client 1.38.0-r9, CVE-2026-124747 (OpenHDID 1.17.3, 2026-12-18):
+# - A sérülékenység a busybox wget parancsában van: FTP-letöltés folytatásakor (-c) nem ellenőrzi, hogy a
+#   folytatás helye a kiszolgáló által közölt fájlméreten belül van-e, így egy rosszindulatú FTP-kiszolgáló
+#   halomtúlcsordulást okozhat (NVD).
+# - A wget kódja benne van a busybox binárisában (/usr/bin/wget hivatkozás), de futás közben semmi nem hívja:
+#   sem az alkalmazás, sem az indítószkript (docker/openhdid), sem a compose-, profil- és Kubernetes-fájlok
+#   ellenőrzései. A Dockerfile csak az építési szakaszokban tölt le vele, https-en, folytatás nélkül,
+#   SHA-256-tal ellenőrzött fájlokat (nginx, headers-more, phpredis). Az ssl_client a wget TLS-segédje,
+#   wget-kódot nem tartalmaz; a busybox-binsh csak a /bin/sh hivatkozás.
+# - Az amd64 image a javított 1.38.0-r13-at kapja (x86_64-re 2026-12-17-én épült), rá ez a bejegyzés nem
+#   illeszkedik; az arm64 image az álló ARM-építők miatt marad 1.38.0-r9-en.
+vulnerabilities:
+  - id: CVE-2026-119586
+    purls:
+      - pkg:apk/alpine/sqlite-libs@3.54.1-r0
+    statement: "A SQLite parancssori programjának .recover parancsa; az image-ben nincs sqlite3 program, a libsqlite3-ban nincs .recover kód (részletek a fájl fejlécében)"
+    expired_at: 2027-01-15
+  - id: CVE-2026-124747
+    purls:
+      - pkg:apk/alpine/busybox@1.38.0-r9
+      - pkg:apk/alpine/busybox-binsh@1.38.0-r9
+      - pkg:apk/alpine/ssl_client@1.38.0-r9
+    statement: "A busybox wget FTP-folytatása; futás közben semmi nem hívja a wget-et, az építés csak https-en, folytatás nélkül tölt le vele (részletek a fájl fejlécében)"
+    expired_at: 2027-01-15

@@ -1,19 +1,18 @@
 #!/usr/bin/env bash
 #
 # OpenHDID – a forrásból épített összetevők verzióinak összevetése a gyártók biztonsági közleményeivel.
-# Az nginx-et, a PHP-t, a libcurl-t, a phpredist és a headers-more-t nem csomagkezelő telepíti, ezért
-# a Trivy nem látja őket; ez a szkript a kapujuk. A kiadás előtti ellenőrzés (preflight, 5. lépés)
-# a Dockerfile rögzítéseivel futtatja és megáll, ha érintett verziót talál; a heti security-scan.yml
-# a legutóbbi image-ből kiolvasott verziókkal futtatja (csak riaszt); a platform.sh check tájékoztatásul.
+# Az nginx-et, a PHP-t, a phpredist és a headers-more-t nem csomagkezelő telepíti, ezért a Trivy nem
+# látja őket; ez a szkript a kapujuk (a libcurl az 1.17.3 óta az Alpine csomagja, azt a Trivy nézi).
+# A kiadás előtti ellenőrzés (preflight, 5. lépés) a Dockerfile rögzítéseivel futtatja és megáll, ha
+# érintett verziót talál; a heti security-scan.yml a legutóbbi image-ből kiolvasott verziókkal
+# futtatja (csak riaszt); a platform.sh check tájékoztatásul.
 #
 # Használat:
 #   upstream-advisories.sh [--exceptions FÁJL] --dockerfile Dockerfile
-#   upstream-advisories.sh [--exceptions FÁJL] nginx=1.31.8 libcurl=8.23.0 php=8.5.12 phpredis=6.3.0 headers-more=0.41
+#   upstream-advisories.sh [--exceptions FÁJL] nginx=1.31.8 php=8.5.12 phpredis=6.3.0 headers-more=0.41
 #
 # Források (a címek env-vel felülírhatók; a tesztek file:// címet és saját parancsot adnak):
 #   nginx           ADVISORY_NGINX_URL  https://nginx.org/en/security_advisories.html („Vulnerable:” sávok)
-#   libcurl         ADVISORY_CURL_URL   https://curl.se/docs/vuln.json (OSV); a csak a curl parancssori
-#                                       eszközt érintő közlemény kimarad: az image-ben csak a libcurl van
 #   php             ADVISORY_PHP_URL    a php.net kiadáslistája a rögzített ágra ({branch}); egy újabb,
 #                                       „security” címkés kiadás azt jelenti, hogy a rögzített verzió javítatlan
 #   phpredis,       ADVISORY_GH         a GitHub-repó közzétett biztonsági közleményei; a parancs egy
@@ -35,10 +34,9 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 EXCEPTIONS="$HERE/upstream-advisories.exceptions"
 NGINX_URL=${ADVISORY_NGINX_URL:-https://nginx.org/en/security_advisories.html}
 NGINX_SEVERITY_NONE="CVE-2009-4487"
-CURL_URL=${ADVISORY_CURL_URL:-https://curl.se/docs/vuln.json}
 PHP_URL=${ADVISORY_PHP_URL:-https://www.php.net/releases/index.php?json&max=100&version=\{branch\}}
 GH_COMMAND=${ADVISORY_GH:-gh api}
-COMPONENTS="nginx libcurl php phpredis headers-more"
+COMPONENTS="nginx php phpredis headers-more"
 
 usage() {
     printf 'HIBA: %s\n' "$*" >&2
@@ -51,12 +49,11 @@ feed_error() {
 }
 
 # The pinned versions, one variable per component (bash 3.2 has no associative arrays).
-v_nginx="" v_libcurl="" v_php="" v_phpredis="" v_headers_more=""
+v_nginx="" v_php="" v_phpredis="" v_headers_more=""
 set_version() {
     [[ $2 =~ ^[0-9]+(\.[0-9]+)+$ ]] || usage "érvénytelen verzió: $1=$2"
     case $1 in
         nginx) v_nginx=$2 ;;
-        libcurl) v_libcurl=$2 ;;
         php) v_php=$2 ;;
         phpredis) v_phpredis=$2 ;;
         headers-more) v_headers_more=$2 ;;
@@ -66,7 +63,6 @@ set_version() {
 version_of() {
     case $1 in
         nginx) printf '%s' "$v_nginx" ;;
-        libcurl) printf '%s' "$v_libcurl" ;;
         php) printf '%s' "$v_php" ;;
         phpredis) printf '%s' "$v_phpredis" ;;
         headers-more) printf '%s' "$v_headers_more" ;;
@@ -84,13 +80,12 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# The Dockerfile pins: ARG NGINX_VERSION, CURL_VERSION, PHPREDIS_VERSION, HEADERS_MORE_VERSION and the PHP image tag.
+# The Dockerfile pins: ARG NGINX_VERSION, PHPREDIS_VERSION, HEADERS_MORE_VERSION and the PHP image tag.
 if [[ -n $dockerfile ]]; then
     [[ -f $dockerfile ]] || usage "nincs ilyen Dockerfile: $dockerfile"
     arg() { sed -n "s/^ARG $1=//p" "$dockerfile"; }
     php_image=$(arg PHP_IMAGE)
     set_version nginx "$(arg NGINX_VERSION)"
-    set_version libcurl "$(arg CURL_VERSION)"
     set_version php "$(sed -E 's/^php:([0-9.]+)-.*/\1/' <<< "$php_image")"
     set_version phpredis "$(arg PHPREDIS_VERSION)"
     set_version headers-more "$(arg HEADERS_MORE_VERSION)"
@@ -185,36 +180,6 @@ if [[ -n $v_nginx ]]; then
         }
         END { if (!failed && count == 0) { print "nginx: a közleményoldalon nincs egyetlen közlemény sem (formátumváltozás?)" > "/dev/stderr"; exit 3 } }
     ' "$WORK/nginx.html" >> "$ROWS" || feed_error "nginx: a közleményoldal formátuma megváltozott ($NGINX_URL)"
-fi
-
-if [[ -n $v_libcurl ]]; then
-    fetch "$CURL_URL" "$WORK/curl.json" libcurl
-    # OSV: affected[].ranges[] of type SEMVER, events introduced / fixed / last_affected in order.
-    jq -r '
-        def intervals:
-            reduce .[] as $e ({open: null, out: []};
-                if ($e | has("introduced")) then .open = ($e.introduced | if . == "0" then "" else . end)
-                elif ($e | has("fixed")) then .out += [[(.open // ""), "ge", $e.fixed, "lt"]] | .open = null
-                elif ($e | has("last_affected")) then .out += [[(.open // ""), "ge", $e.last_affected, "le"]] | .open = null
-                elif ($e | has("limit")) then .
-                else error("unknown range event: \($e | tojson)") end)
-            | .out + (if .open == null then [] else [[.open, "ge", "", ""]] end);
-        if type != "array" or length == 0 then error("not a non-empty list of OSV entries") else . end
-        | .[]
-        | . as $a
-        | if (($a.id | type) != "string") or (($a.affected | type) != "array") then error("an entry without id or affected list") else . end
-        | [$a.affected[].ranges[]? | select(.type == "SEMVER") | .events] as $ranges
-        | (if $ranges != [] then [$ranges[] | intervals[]]
-           else [$a.affected[].versions[]? | [., "ge", ., "le"]] end) as $rows
-        | if $rows == [] then error("\($a.id): no SEMVER range and no version list") else . end
-        | ([($a.aliases // [])[] | select(startswith("CVE-"))] | first // $a.id) as $shown
-        | ([$a.id] + ($a.aliases // []) | map(ascii_upcase) | join(" ")) as $ids
-        | ([$ranges[][] | .fixed // empty] | join(", ")) as $fixed
-        | (if ($a.database_specific.affects // "") == "tool" then "csak a curl parancssori eszközt érinti; az image-ben csak a libcurl van" else "" end) as $skip
-        | $rows[]
-        | ["libcurl", $shown, $ids, (($a.summary // "") | gsub("[\t\r\n]+"; " ")), ($a.database_specific.www // ""), $fixed, $skip] + .
-        | @tsv
-    ' "$WORK/curl.json" >> "$ROWS" || feed_error "libcurl: a curl.se közleménylistájának formátuma megváltozott ($CURL_URL)"
 fi
 
 if [[ -n $v_php ]]; then

@@ -93,11 +93,22 @@ jobs:
           cache-from: type=gha,scope=${{ steps.version.outputs.slug }}
           cache-to: type=gha,mode=max,scope=${{ steps.version.outputs.slug }}
       - name: Vulnerability and secret scan (fixable HIGH/CRITICAL stops the release)
+        # No waiver, except the release's own public waiver file while it exists: a fixed Alpine package
+        # published for one architecture only, for code the image does not contain, with a short review
+        # date (its header holds the evidence). The weekly scan does not read it.
         run: |
           docker save openhdid:scan -o "$RUNNER_TEMP/image.tar"
-          docker run --rm -v "$RUNNER_TEMP/image.tar:/image.tar:ro" "$TRIVY_IMAGE" image --input /image.tar \
-            --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress
+          mount=()
+          flags=()
+          if [ -f "$WAIVERS" ]; then
+            mount=(-v "$PWD/$WAIVERS:/waivers.yaml:ro")
+            flags=(--ignorefile /waivers.yaml --show-suppressed)
+          fi
+          docker run --rm -v "$RUNNER_TEMP/image.tar:/image.tar:ro" "${mount[@]}" "$TRIVY_IMAGE" image --input /image.tar \
+            --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed "${flags[@]}" --exit-code 1 --no-progress
           rm -f "$RUNNER_TEMP/image.tar"
+        env:
+          WAIVERS: .github/scripts/openhdid-image.trivyignore.yaml
       - name: Push by digest
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0

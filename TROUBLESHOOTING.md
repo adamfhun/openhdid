@@ -442,19 +442,26 @@ Az EWS hibaszövege a HTTP-státusszal kezdődik, és megmondja, mit válaszolt 
 error starts with the HTTP status and says what Exchange answered.
 
 - `HTTP 401 … the server offers: Negotiate, NTLM` – a kiszolgáló csak Windows-hitelesítést kínál:
-  `EWS_AUTH=ntlm` és `EWS_USERNAME=TARTOMANY\felhasznalo` (1.8.1-től; az 1.8.0 image libcurl-je már
-  NTLM-képes volt, de a kérés hitelesítés nélkül ment ki, és `ntlm` mellett is ugyanez a 401 jött;
-  régebbi image-dzsel a basic engedélyezése az EWS virtuális könyvtáron vagy SMTP-összekötő:
-  `MAIL_MAILER=smtp`, `MAIL_HOST`, `MAIL_PORT=587`, STARTTLS). Ha `ntlm` mellett 1.8.1-től is 401 jön:
-  a tartományvezérlő utasította el a fiókot (név alakja, jelszó, letiltott vagy NTLM-tiltott fiók).
-  `HTTP 401 … Basic` basic mellett: jelszó, postaláda; Exchange Online-nál `oauth`. / The server offers
-  Windows authentication only: `EWS_AUTH=ntlm` and `EWS_USERNAME=DOMAIN\user` (from 1.8.1; the 1.8.0
-  image already had an NTLM-capable libcurl, but the request went out without credentials and the same
-  401 came with `ntlm` set; with an older image enable basic authentication on the EWS virtual
-  directory, or use an SMTP connector: `MAIL_MAILER=smtp`, `MAIL_HOST`, `MAIL_PORT=587`, STARTTLS). A 401
-  with `ntlm` from 1.8.1 on: the domain controller refused the account (name form, password, disabled
-  or NTLM-restricted account). `HTTP 401 … Basic` with basic set: password, mailbox; Exchange Online:
-  `oauth`.
+  `EWS_AUTH=ntlm` és `EWS_USERNAME=TARTOMANY\felhasznalo` (vagy `felhasznalo@tartomany`). Az 1.17.3-tól
+  az NTLMv2 az alkalmazás saját kódja (MIC, szolgáltatásnév és a TLS-tanúsítványhoz kötés, az Exchange
+  Extended Protection beállítása mellett is); a libcurl NTLM-je nem kell. A hibaszöveg megmondja, hol
+  akadt el: `did not start` – a kiszolgáló nem küldött NTLM-kihívást (az EWS virtuális könyvtáron nincs
+  Windows-hitelesítés NTLM-mel); `was refused` – a tartományvezérlő utasította el a fiókot (név alakja,
+  jelszó, letiltott vagy NTLM-tiltott fiók), vagy Extended Protection mellett egy TLS-t bontó proxy vagy
+  terheléselosztó áll az Exchange előtt; `not kept open` – a két NTLM-lépés között egy proxy vagy
+  terheléselosztó bontotta a kapcsolatot. Tartalék: basic az EWS virtuális könyvtáron, vagy
+  SMTP-összekötő (`MAIL_MAILER=smtp`, `MAIL_HOST`, `MAIL_PORT=587`, STARTTLS). `HTTP 401 … Basic` basic
+  mellett: jelszó, postaláda; Exchange Online-nál `oauth`. / The server offers Windows authentication
+  only: `EWS_AUTH=ntlm` and `EWS_USERNAME=DOMAIN\user` (or `user@domain`). From 1.17.3 NTLMv2 is the
+  application's own code (MIC, service name and the binding to the TLS certificate, so it also works with
+  Exchange Extended Protection); libcurl's NTLM is not needed. The error says where it stopped: `did not
+  start` – the server sent no NTLM challenge (no Windows authentication with NTLM on the EWS virtual
+  directory); `was refused` – the domain controller refused the account (name form, password, disabled or
+  NTLM-restricted account), or, with Extended Protection, a proxy or load balancer that ends TLS stands in
+  front of Exchange; `not kept open` – a proxy or load balancer closed the connection between the two
+  NTLM steps. Fallback: basic on the EWS virtual directory, or an SMTP connector (`MAIL_MAILER=smtp`,
+  `MAIL_HOST`, `MAIL_PORT=587`, STARTTLS). `HTTP 401 … Basic` with basic set: password, mailbox; Exchange
+  Online: `oauth`.
 - `HTTP 404` vagy `HTML answer (sign-in page or proxy?)` – rossz `EWS_URL` (helyesen
   `https://<kiszolgáló>/EWS/Exchange.asmx`), vagy egy bejelentkező oldal, proxy válaszolt. / Wrong
   `EWS_URL` (`https://<host>/EWS/Exchange.asmx`), or a sign-in page or proxy answered.
